@@ -1146,7 +1146,8 @@ function paintStats(now) {
         const what = names[u.mid] + (u.rid ? ` \u00b7 layer ${u.rid}` : "");
         if (u.kind === "audio") { line(what, myMeta.muted && names[u.mid] === "Microphone" ? "muted" : kbps(r)); continue; }
         const held = u.limit && u.limit !== "none" ? ` \u00b7 held back by ${u.limit}` : "";
-        line(what, u.w && u.active ? `${shape(u)} \u00b7 ${kbps(r)}${held}` : "off: nobody is using it", !!held);
+        const on = u.w && u.active;
+        line(what, on ? `${shape(u)} \u00b7 ${kbps(r)}${held}` : "off: nobody is watching at this size", on && !!held);
     }
 
     const byMid = new Map(now.down.map((d) => [d.mid, d]));
