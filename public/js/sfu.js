@@ -210,6 +210,43 @@ export class Sfu extends EventTarget {
         return n;
     }
 
+    // One reading of both connections, in plain objects: what we are sending
+    // per layer, what we are receiving per track, and how the path is doing.
+    // Counters are totals since the start; the caller subtracts two readings
+    // to get a rate.
+    async stats() {
+        const out = { up: [], down: [], sources: [], rtt: null, available: null };
+        if (this.pub) {
+            for (const r of (await this.pub.pc.getStats()).values()) {
+                if (r.type === "outbound-rtp") {
+                    out.up.push({
+                        kind: r.kind, mid: r.mid, rid: r.rid || "", w: r.frameWidth, h: r.frameHeight,
+                        fps: r.framesPerSecond, bytes: r.bytesSent, limit: r.qualityLimitationReason,
+                        active: r.active !== false, encoder: r.encoderImplementation || "",
+                    });
+                } else if (r.type === "media-source" && r.kind === "audio") {
+                    out.sources.push({ trackId: r.trackIdentifier, level: r.audioLevel || 0 });
+                } else if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded") {
+                    out.rtt = r.currentRoundTripTime;
+                    out.available = r.availableOutgoingBitrate;
+                }
+            }
+        }
+        if (this.sub) {
+            for (const r of (await this.sub.pc.getStats()).values()) {
+                if (r.type !== "inbound-rtp") continue;
+                out.down.push({
+                    kind: r.kind, mid: r.mid, trackId: r.trackIdentifier, level: r.audioLevel || 0,
+                    w: r.frameWidth, h: r.frameHeight, fps: r.framesPerSecond,
+                    bytes: r.bytesReceived, lost: r.packetsLost || 0, got: r.packetsReceived || 0,
+                    freezes: r.freezeCount || 0, concealed: r.concealedSamples || 0,
+                    samples: r.totalSamplesReceived || 0, decoder: r.decoderImplementation || "",
+                });
+            }
+        }
+        return out;
+    }
+
     transform(endpoint, options) {
         if (SCRIPTED) {
             endpoint.transform = new RTCRtpScriptTransform(this.worker, options);

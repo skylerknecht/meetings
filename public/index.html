@@ -13,7 +13,16 @@
     <h1>Meetings</h1>
     <input id="join-room" placeholder="Room" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="40">
     <input id="join-name" placeholder="Your name" autocomplete="off" maxlength="40">
+    <div id="check" hidden>
+        <div class="preview"><video id="check-video" autoplay muted playsinline></video><span id="check-none">Camera is off</span></div>
+        <div class="bar" title="Your microphone level"><i id="check-level"></i></div>
+        <label class="row">Microphone <select id="check-mic"></select></label>
+        <label class="row">Camera <select id="check-cam"></select></label>
+        <label class="tick"><input type="checkbox" id="start-mic"> Join with my microphone on</label>
+        <label class="tick"><input type="checkbox" id="start-cam"> Join with my camera on</label>
+    </div>
     <p id="join-error" class="error" hidden></p>
+    <button id="check-go">Check camera and microphone</button>
     <button id="join-go" class="primary">Join</button>
 </main>
 
@@ -21,7 +30,7 @@
     <button id="pill" class="pill" title="Connection"><i class="dot"></i><span id="room-name"></span></button>
     <section id="stage" hidden></section>
     <section id="tiles" class="grid"></section>
-    <p id="hint" class="hint" hidden></p>
+    <p id="hint" class="hint" hidden><span id="hint-text"></span> <button id="hint-copy" class="link" hidden>Copy invite link</button></p>
     <nav id="dock">
         <button id="mic" class="off"><span>Unmute</span></button>
         <button id="cam"><span>Camera</span></button>
@@ -38,6 +47,7 @@
         <p class="note">Names come from the server and anyone can claim any name. The code is the part that cannot be faked: read yours out, and accept someone only when their code matches what they see for themselves.</p>
         <p class="mine">Your code <b id="my-code"></b></p>
         <div id="keys-list"></div>
+        <button id="copy-link">Copy invite link</button>
         <button id="keys-done">Done</button>
     </div>
 </div>
@@ -45,6 +55,11 @@
 <div id="prefs" class="scrim" hidden>
     <div class="card wide" role="dialog" aria-labelledby="prefs-title">
         <h2 id="prefs-title">Settings</h2>
+        <h3>Sound</h3>
+        <label class="row">Microphone <select id="pref-mic"></select></label>
+        <div class="bar" title="Your microphone level"><i id="mic-level"></i></div>
+        <p class="note" id="mic-note">Unmute to see your microphone level.</p>
+        <label class="row" id="spk-row">Speaker <select id="pref-spk"></select></label>
         <label class="row">Noise removal
             <select id="pref-noise">
                 <option value="strong">Strong: removes keyboards, fans, background</option>
@@ -52,6 +67,14 @@
                 <option value="off">Off: for music</option>
             </select>
         </label>
+        <label class="row">Join and leave sounds
+            <select id="pref-sounds">
+                <option value="on">On</option>
+                <option value="off">Off</option>
+            </select>
+        </label>
+        <h3>Picture</h3>
+        <label class="row">Camera <select id="pref-camdev"></select></label>
         <label class="row">Camera quality
             <select id="pref-cam">
                 <option value="high">High: 1080p, 60 fps</option>
@@ -64,7 +87,7 @@
                 <option value="detail">Sharp: best for text and code</option>
             </select>
         </label>
-        <p class="note">Camera and screen share changes apply the next time you turn them on.</p>
+        <p class="note">Camera quality and screen share changes apply the next time you turn them on.</p>
         <div class="usage">
             <div class="usage-head"><span>Cloudflare usage this month</span><b id="usage-text">…</b></div>
             <div class="bar"><i id="usage-bar"></i></div>
@@ -72,6 +95,14 @@
         </div>
         <p class="note" id="conn-note"></p>
         <button id="prefs-done">Done</button>
+    </div>
+</div>
+
+<div id="stats" class="scrim" hidden>
+    <div class="card wide" role="dialog" aria-labelledby="stats-title">
+        <h2 id="stats-title">Call statistics</h2>
+        <div id="stats-body" class="stats"></div>
+        <button id="stats-done">Done</button>
     </div>
 </div>
 

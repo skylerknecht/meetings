@@ -15,6 +15,9 @@
 import { Room, cleanRoom } from "./room.js";
 import { Sfu, e2eeSupported } from "./sfu.js";
 import { denoise } from "./denoise.js";
+import { capture, fill, chosen, choose, canPickSpeaker, sendTo } from "./devices.js";
+import { chime, primeSounds } from "./sounds.js";
+import { meter } from "./meter.js";
 import {
     sealState, setKeySink, startSeal, myKeyPayload, notePeer, peerFingerprint,
     isTrusted, knownPeer, sealMediaKeyFor, takeMediaKey, trust, distrust, rotate,
@@ -74,8 +77,13 @@ const pulls = new Map();          // key -> { key, uid, kind, role, sessionId, t
 const tiles = new Map();          // id -> { id, uid, role, root, video, big, sub, label, muted }
 let spot = "";                    // tile id on the stage, or "" for the grid
 
-const mine = { mic: null, micTrack: null, micClean: null, cam: null, camTrack: null, screen: null, screenTrack: null };
-const myMeta = { sid: "", a: "", v: "", s: "", muted: true };
+const mine = {
+    mic: null, micTrack: null, micClean: null, cam: null, camTrack: null,
+    screen: null, screenTrack: null, screenAudio: null, screenAudioTrack: null,
+};
+// What we publish, as the room sees it: session, mic, camera, screen, and the
+// sound that goes with the screen.
+const myMeta = { sid: "", a: "", v: "", s: "", sa: "", muted: true };
 
 let toastTimer = 0;
 function toast(text, ms = 3500) {
@@ -109,6 +117,9 @@ async function join() {
     $("join-error").hidden = true;
     $("join-go").disabled = true;
     setPref("name", name);
+    // This is the click the browser needs before it will play a sound.
+    primeSounds();
+    stopCheck();
 
     worker = new Worker("/js/e2ee-worker.js", { type: "module" });
     worker.addEventListener("message", (e) => { if (e.data.t === "tally") onTally(e.data.people); });
@@ -189,11 +200,15 @@ async function onWelcome(m) {
     setTimeout(() => {
         if ([...people.keys()].some((uid) => knownPeer(uid) && !isTrusted(uid))) openKeys();
     }, 1200);
+    // Come in as you were (a reload), or as you asked on the way in.
+    const start = resume && resume.room === roomName
+        ? resume
+        : { cam: $("start-cam").checked && checked, mic: $("start-mic").checked && checked };
     saveStay();
-    if (resume && resume.room === roomName) {
-        if (resume.cam) setCamera(true);
-        if (resume.mic) setMic(true);
-    }
+    if (start.cam) setCamera(true);
+    if (start.mic) setMic(true);
+    refreshDevices();
+    setInterval(tick, TICK);
     try {
         if (sessionStorage.getItem(`${RESUME}.shared`)) {
             sessionStorage.removeItem(`${RESUME}.shared`);
@@ -206,6 +221,7 @@ function onJoined(p) {
     people.set(p.uid, p);
     ensureTile(`${p.uid}:cam`, p.uid, "cam");
     toast(`${p.name} joined`);
+    if (pref("sounds", "on") === "on") chime("join");
     paint();
 }
 
@@ -218,7 +234,9 @@ function onLeft({ uid }) {
     dropTile(`${uid}:cam`);
     dropTile(`${uid}:screen`);
     if (spot.startsWith(`${uid}:`)) spot = "";
+    speakingUntil.delete(uid);
     toast(`${p.name} left`);
+    if (pref("sounds", "on") === "on") chime("leave");
     // Somebody who held our key has gone. They could still fetch our frames
     // from the SFU, so the key they hold stops being the key we send under.
     if (wasTrusted) rekey();
@@ -310,8 +328,10 @@ function revoke(uid) {
 
 // How long somebody's frames have been failing to open, in tallies (seconds).
 const blockedFor = new Map();
+const undecoded = new Map();      // uid -> frames of theirs that never opened
 function onTally(report) {
     for (const [uid, t] of Object.entries(report)) {
+        if (t.bad) undecoded.set(uid, (undecoded.get(uid) || 0) + t.bad);
         if (t.ok > 0 || t.bad === 0) { blockedFor.delete(uid); continue; }
         const n = (blockedFor.get(uid) || 0) + 1;
         blockedFor.set(uid, n);
@@ -342,6 +362,7 @@ function paintKeys() {
             const b = el("button", "danger", "Revoke");
             b.addEventListener("click", () => revoke(p.uid));
             row.append(b);
+            if (holdsKey(p.uid)) row.append(mixRow(p.uid));
         } else if (fp) {
             const b = el("button", "primary", "Accept");
             b.addEventListener("click", () => accept(p.uid));
@@ -349,6 +370,53 @@ function paintKeys() {
         }
         list.append(row);
     }
+}
+
+// How loud somebody is FOR YOU, and whether you hear them at all. Yours
+// alone: they are not told and nobody else is affected. Remembered by their
+// code rather than their name, so it follows the person and not a nickname.
+const mixOf = (uid) => {
+    const fp = peerFingerprint(uid);
+    const v = Number(pref(`vol.${fp}`, "100"));
+    return { volume: Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 100, hushed: pref(`hush.${fp}`, "") === "1" };
+};
+
+function applyMix(uid) {
+    const { volume, hushed } = mixOf(uid);
+    for (const it of pulls.values()) {
+        if (it.uid !== uid || !it.audio) continue;
+        it.audio.volume = volume / 100;
+        it.audio.muted = hushed;
+    }
+}
+
+function mixRow(uid) {
+    const fp = peerFingerprint(uid);
+    const { volume, hushed } = mixOf(uid);
+    const row = el("div", "mix");
+    const slider = el("input");
+    slider.type = "range"; slider.min = "0"; slider.max = "100"; slider.value = String(volume);
+    slider.setAttribute("aria-label", "Their volume for you");
+    const label = el("span", "", `${volume}%`);
+    slider.addEventListener("input", () => {
+        setPref(`vol.${fp}`, slider.value);
+        label.textContent = `${slider.value}%`;
+        applyMix(uid);
+    });
+    const hush = el("button", hushed ? "danger" : "", hushed ? "Muted for you" : "Mute for me");
+    hush.addEventListener("click", () => {
+        setPref(`hush.${fp}`, mixOf(uid).hushed ? "" : "1");
+        applyMix(uid);
+        paintKeys();
+    });
+    row.append(el("span", "", "Volume"), slider, label, hush);
+    return row;
+}
+
+async function copyLink() {
+    const link = `${location.origin}/${roomName}`;
+    try { await navigator.clipboard.writeText(link); toast("Invite link copied."); }
+    catch (e) { toast(link, 9000); }      // no clipboard access: show it to copy by hand
 }
 
 // --------------------------------------------------------------------- pulls
@@ -373,6 +441,7 @@ function desired() {
         add("mic", "audio", p.meta.a);
         add("cam", "video", p.meta.v);
         add("screen", "video", p.meta.s);
+        add("saudio", "audio", p.meta.sa);
     }
     return out;
 }
@@ -459,6 +528,8 @@ function onTrack({ key, track }) {
         a.autoplay = true;
         a.srcObject = new MediaStream([track]);
         $("audio").append(a);
+        sendTo(a);
+        applyMix(it.uid);
         a.play().catch(() => needGesture());
     }
     paint();
@@ -506,15 +577,18 @@ async function setMic(on) {
         const mode = pref("noise", "strong");
         stopMicCapture();
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    echoCancellation: true, autoGainControl: true,
-                    noiseSuppression: mode === "standard",
-                    voiceIsolation: mode === "standard",
-                },
+            const stream = await capture("audioinput", {
+                echoCancellation: true, autoGainControl: true,
+                noiseSuppression: mode === "standard",
+                voiceIsolation: mode === "standard",
             });
             mine.micTrack = stream.getAudioTracks()[0];
         } catch (err) { toast(deviceError("microphone", err)); return; }
+        // Unplugged mid-call. Say so and go quiet, rather than looking live
+        // while sending nothing.
+        mine.micTrack.addEventListener("ended", () => {
+            if (!myMeta.muted) { toast("Your microphone disconnected."); setMic(false); }
+        });
         let sending = mine.micTrack;
         if (mode === "strong") {
             mine.micClean = await denoise(mine.micTrack);
@@ -522,6 +596,7 @@ async function setMic(on) {
             else toast("Strong noise removal is not available here; using the microphone as it is.", 6000);
         }
         await mine.mic.sender.replaceTrack(sending);
+        refreshDevices();            // names appear once the mic has been granted
     } else {
         await mine.mic.sender.replaceTrack(null);
         stopMicCapture();
@@ -532,19 +607,26 @@ async function setMic(on) {
     paint();
 }
 
+async function openCamera() {
+    const q = CAMERA[pref("cam", "high")] || CAMERA.high;
+    const stream = await capture("videoinput", q.capture);
+    const track = stream.getVideoTracks()[0];
+    track.addEventListener("ended", () => { if (mine.camTrack === track) setCamera(false); });
+    return { track, q };
+}
+
 async function setCamera(on) {
     if (on === !!mine.cam) return;
     try {
         if (on) {
-            const q = CAMERA[pref("cam", "high")] || CAMERA.high;
-            let stream;
-            try { stream = await navigator.mediaDevices.getUserMedia({ video: q.capture }); }
+            let got;
+            try { got = await openCamera(); }
             catch (err) { toast(deviceError("camera", err)); return; }
-            mine.camTrack = stream.getVideoTracks()[0];
-            mine.camTrack.addEventListener("ended", () => setCamera(false));
+            mine.camTrack = got.track;
             // A face that stutters reads worse than a face that softens.
-            mine.cam = await sfu.push("video", mine.camTrack, q.layers, "maintain-framerate");
+            mine.cam = await sfu.push("video", mine.camTrack, got.q.layers, "maintain-framerate");
             myMeta.v = mine.cam.trackName;
+            refreshDevices();
         } else {
             const mid = mine.cam.mid;
             mine.cam = null;
@@ -559,6 +641,20 @@ async function setCamera(on) {
     paint();
 }
 
+// A different camera, without leaving and re-entering everybody's screen: the
+// new picture is swapped into the stream that is already being sent.
+async function swapCamera() {
+    if (!mine.cam) return;
+    let got;
+    try { got = await openCamera(); }
+    catch (err) { toast(deviceError("camera", err)); return; }
+    const old = mine.camTrack;
+    mine.camTrack = got.track;
+    await mine.cam.sender.replaceTrack(got.track);
+    if (old) old.stop();
+    paint();
+}
+
 async function setScreen(on) {
     if (on === !!mine.screen) return;
     try {
@@ -568,12 +664,25 @@ async function setScreen(on) {
             try {
                 stream = await navigator.mediaDevices.getDisplayMedia({
                     video: { frameRate: { ideal: SCREEN.maxFramerate, max: SCREEN.maxFramerate } },
-                    audio: false,
+                    // The sound of what is being shared, when the browser can
+                    // capture it and the person ticks the box. Untouched: it
+                    // is a video or a game, not a voice, and every one of
+                    // these filters would mangle it. restrictOwnAudio keeps
+                    // THIS call's voices out of it where the browser supports
+                    // that, so nobody is sent their own voice back.
+                    audio: {
+                        echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+                        suppressLocalAudioPlayback: false, restrictOwnAudio: true,
+                    },
                     // Do not offer this call's own tab: sharing it is a hall
                     // of mirrors. Do offer "share this tab instead", so moving
                     // to another tab mid-share does not mean starting over.
                     selfBrowserSurface: "exclude",
                     surfaceSwitching: "include",
+                    // Whole-system sound includes everybody in this call, and
+                    // sending that back to them is an echo no canceller sees.
+                    // A tab's or a window's own sound does not have that
+                    // problem, and stays on offer.
                     systemAudio: "exclude",
                 });
             } catch (err) {
@@ -581,6 +690,7 @@ async function setScreen(on) {
                 return;
             }
             mine.screenTrack = stream.getVideoTracks()[0];
+            mine.screenAudioTrack = stream.getAudioTracks()[0] || null;
             // "motion" keeps the frame rate and lets sharpness give; "detail"
             // keeps every pixel and lets the frame rate give.
             const hint = pref("screen", "motion");
@@ -590,18 +700,24 @@ async function setScreen(on) {
             mine.screen = await sfu.push("video", mine.screenTrack, [{ ...SCREEN }],
                 hint === "detail" ? "maintain-resolution" : "maintain-framerate");
             myMeta.s = mine.screen.trackName;
+            if (mine.screenAudioTrack) {
+                mine.screenAudio = await sfu.push("audio", mine.screenAudioTrack, [{ maxBitrate: 128_000 }]);
+                myMeta.sa = mine.screenAudio.trackName;
+            }
             ensureTile("me:screen", me.uid, "screen");
+            toast(mine.screenAudioTrack ? "Sharing your screen with its sound."
+                : "Sharing your screen. No sound: pick a tab and tick \u201cshare tab audio\u201d to include it.", 6000);
         } else {
-            const mid = mine.screen.mid;
-            mine.screen = null;
-            if (mine.screenTrack) mine.screenTrack.stop();
-            mine.screenTrack = null;
-            myMeta.s = "";
+            const mids = [mine.screen.mid, mine.screenAudio && mine.screenAudio.mid];
+            mine.screen = mine.screenAudio = null;
+            for (const t of [mine.screenTrack, mine.screenAudioTrack]) if (t) t.stop();
+            mine.screenTrack = mine.screenAudioTrack = null;
+            myMeta.s = myMeta.sa = "";
             dropTile("me:screen");
             if (spot === "me:screen") spot = "";
-            await sfu.unpush([mid]);
+            await sfu.unpush(mids);
         }
-        room.meta({ s: myMeta.s });
+        room.meta({ s: myMeta.s, sa: myMeta.sa });
     } catch (err) { fatal(err); }
     paint();
 }
@@ -726,10 +842,11 @@ function paint() {
     }
 
     const others = [...people.values()];
-    const hint = !others.length ? "Nobody else is here yet. Send them this page\u2019s address."
+    const hint = !others.length ? "Nobody else is here yet."
         : others.some((p) => knownPeer(p.uid) && !isTrusted(p.uid)) ? "Someone is waiting: open People to check their code."
         : "";
-    $("hint").textContent = hint;
+    $("hint-text").textContent = hint;
+    $("hint-copy").hidden = others.length > 0;
     $("hint").hidden = !hint;
 
     $("mic").className = myMeta.muted ? "off" : "on";
@@ -763,6 +880,178 @@ function scheduleLayers() {
             if (rid !== it.rid) { it.rid = rid; sfu.prefer(it, rid); }
         }
     }, 400);
+}
+
+// ------------------------------------------------------ levels and statistics
+//
+// Four times a second the two connections are asked how they are doing, and
+// that one reading feeds everything that moves by itself: the ring round
+// whoever is talking, your own microphone bar, and the statistics panel.
+//
+// Levels come from the connection, not from listening to the audio ourselves.
+// The browser already measures every stream it decodes, and it does so
+// whether or not the page has ever been clicked -- which a listener of our
+// own would not, after an automatic reload.
+
+const TICK = 250;
+const SPEAKING = 0.02;            // of full scale; above this is somebody talking
+const HOLD = 600;                 // ms a ring outlasts the sound, so it does not flicker
+const speakingUntil = new Map();  // uid -> time the ring comes off
+let before = null;                // the previous reading, for rates
+let ticks = 0;
+let rates = { up: new Map(), down: new Map() };
+
+function ring(uid, level, now) {
+    if (level > SPEAKING) speakingUntil.set(uid, now + HOLD);
+    const on = (speakingUntil.get(uid) || 0) > now;
+    const id = uid === me.uid ? "me:cam" : `${uid}:cam`;
+    const t = tiles.get(id);
+    if (t) t.root.classList.toggle("speaking", on);
+}
+
+async function tick() {
+    if (!sfu || !sfu.ready || document.hidden) return;
+    let now;
+    try { now = await sfu.stats(); } catch (e) { return; }
+    const at = performance.now();
+    const byMid = new Map(now.down.map((d) => [d.mid, d]));
+
+    // Who is talking. Screen sound is not somebody talking.
+    for (const it of pulls.values()) {
+        if (it.role !== "mic") continue;
+        const d = byMid.get(it.mid);
+        ring(it.uid, d && !mixOf(it.uid).hushed ? d.level : 0, at);
+    }
+    const sent = mine.micClean ? mine.micClean.track : mine.micTrack;
+    const mineNow = sent ? (now.sources.find((x) => x.trackId === sent.id) || {}).level || 0 : 0;
+    ring(me.uid, myMeta.muted ? 0 : mineNow, at);
+
+    if (!$("prefs").hidden) {
+        $("mic-level").style.width = `${Math.min(100, Math.round(Math.sqrt(mineNow) * 100))}%`;
+        $("mic-note").textContent = myMeta.muted ? "Unmute to see your microphone level."
+            : "Talk: the bar should move. If it does not, pick another microphone.";
+    }
+
+    // Rates once a second, from the difference between two readings.
+    if (++ticks % 4 === 0) {
+        if (before) {
+            const secs = (at - before.at) / 1000;
+            const rate = (a, b, key) => new Map(a.map((x) => {
+                const was = b.find((y) => y.mid === x.mid && (y.rid || "") === (x.rid || ""));
+                return [`${x.mid}:${x.rid || ""}`, was ? Math.max(0, (x[key] - was[key]) * 8 / secs) : 0];
+            }));
+            rates = { up: rate(now.up, before.now.up, "bytes"), down: rate(now.down, before.now.down, "bytes") };
+        }
+        before = { now, at };
+        if (!$("stats").hidden) paintStats(now);
+    }
+}
+
+const kbps = (bits) => (bits >= 1e6 ? `${(bits / 1e6).toFixed(1)} Mbps` : `${Math.round(bits / 1e3)} kbps`);
+const shape = (x) => (x.w && x.h ? `${x.w}\u00d7${x.h} @ ${Math.round(x.fps || 0)} fps` : "no picture yet");
+
+function paintStats(now) {
+    const body = $("stats-body");
+    body.replaceChildren();
+    const line = (label, value, bad) => {
+        const row = el("div", "line");
+        row.append(el("span", "", label), el("span", bad ? "bad" : "", value));
+        body.append(row);
+    };
+    const head = (text) => body.append(el("h4", "", text));
+
+    head("Connection");
+    line("Round trip", now.rtt == null ? "\u2014" : `${Math.round(now.rtt * 1000)} ms`, now.rtt > 0.3);
+    line("Room to send", now.available ? kbps(now.available) : "\u2014");
+    line("Version", myVersion.slice(0, 8) || "\u2014");
+
+    head("You are sending");
+    const names = { [mine.mic && mine.mic.mid]: "Microphone", [mine.cam && mine.cam.mid]: "Camera",
+        [mine.screen && mine.screen.mid]: "Screen", [mine.screenAudio && mine.screenAudio.mid]: "Screen sound" };
+    const ups = now.up.filter((u) => names[u.mid]).sort((a, b) => (a.rid || "").localeCompare(b.rid || ""));
+    if (!ups.length) line("Nothing", "\u2014");
+    for (const u of ups) {
+        const r = rates.up.get(`${u.mid}:${u.rid}`) || 0;
+        const what = names[u.mid] + (u.rid ? ` \u00b7 layer ${u.rid}` : "");
+        if (u.kind === "audio") { line(what, myMeta.muted && names[u.mid] === "Microphone" ? "muted" : kbps(r)); continue; }
+        const held = u.limit && u.limit !== "none" ? ` \u00b7 held back by ${u.limit}` : "";
+        line(what, u.w ? `${shape(u)} \u00b7 ${kbps(r)}${held}` : "not being sent", !!held);
+    }
+
+    const byMid = new Map(now.down.map((d) => [d.mid, d]));
+    for (const p of people.values()) {
+        if (!holdsKey(p.uid)) continue;
+        head(p.name);
+        let any = false;
+        for (const [role, label] of [["cam", "Camera"], ["screen", "Screen"], ["mic", "Voice"], ["saudio", "Screen sound"]]) {
+            const it = pulls.get(`${p.uid}:${role}`);
+            const d = it && byMid.get(it.mid);
+            if (!d) continue;
+            any = true;
+            const r = rates.down.get(`${d.mid}:`) || 0;
+            const loss = d.got + d.lost > 0 ? (d.lost / (d.got + d.lost)) * 100 : 0;
+            const lossText = loss >= 0.1 ? ` \u00b7 ${loss.toFixed(1)}% lost` : "";
+            if (d.kind === "video") {
+                line(label, `${shape(d)} \u00b7 ${kbps(r)}${lossText}${d.freezes ? ` \u00b7 ${d.freezes} freezes` : ""}`, loss > 3);
+            } else {
+                const gaps = d.samples > 0 ? (d.concealed / d.samples) * 100 : 0;
+                line(label, `${kbps(r)}${lossText}${gaps >= 0.5 ? ` \u00b7 ${gaps.toFixed(1)}% patched` : ""}`, loss > 3 || gaps > 5);
+            }
+        }
+        if (!any) line("Nothing arriving", "\u2014");
+        const lostFrames = undecoded.get(p.uid) || 0;
+        if (lostFrames) line("Frames that would not decrypt", String(lostFrames), true);
+    }
+}
+
+// -------------------------------------------------------------------- devices
+
+async function refreshDevices() {
+    await Promise.all([
+        fill($("pref-mic"), "audioinput"), fill($("check-mic"), "audioinput"),
+        fill($("pref-camdev"), "videoinput"), fill($("check-cam"), "videoinput"),
+        fill($("pref-spk"), "audiooutput"),
+    ]);
+    $("spk-row").hidden = !canPickSpeaker();
+}
+
+// ------------------------------------------------------------ before joining
+//
+// A look at yourself and a bar that moves when you talk, before anybody else
+// can see or hear you. Nothing here is sent anywhere: it is your own camera on
+// your own screen. It all stops the moment you join, and what you publish in
+// the call is started fresh by the call.
+
+let checked = false;              // was the check opened this visit
+const check = { cam: null, mic: null, meter: null, timer: 0 };
+
+function stopCheck() {
+    clearInterval(check.timer);
+    if (check.meter) check.meter.stop();
+    for (const t of [check.cam, check.mic]) if (t) t.stop();
+    check.cam = check.mic = check.meter = null;
+    $("check-video").srcObject = null;
+}
+
+async function startCheck() {
+    stopCheck();
+    checked = true;
+    $("check").hidden = false;
+    $("check-go").hidden = true;
+    try {
+        check.mic = (await capture("audioinput", { echoCancellation: true, autoGainControl: true, noiseSuppression: true }))
+            .getAudioTracks()[0];
+        check.meter = meter(check.mic);
+        check.timer = setInterval(() => {
+            $("check-level").style.width = `${Math.round(check.meter.level() * 100)}%`;
+        }, 80);
+    } catch (err) { showJoinError(deviceError("microphone", err)); $("join-go").disabled = false; }
+    try {
+        check.cam = (await capture("videoinput", { width: { ideal: 1280 }, height: { ideal: 720 } })).getVideoTracks()[0];
+        $("check-video").srcObject = new MediaStream([check.cam]);
+        $("check-none").hidden = true;
+    } catch (err) { $("check-none").hidden = false; $("check-none").textContent = deviceError("camera", err); }
+    refreshDevices();
 }
 
 // --------------------------------------------------------------------- usage
@@ -933,7 +1222,7 @@ function leave() {
     if (room) room.leave();
     if (sfu) sfu.stop();
     stopMicCapture();
-    for (const t of [mine.camTrack, mine.screenTrack]) if (t) t.stop();
+    for (const t of [mine.camTrack, mine.screenTrack, mine.screenAudioTrack]) if (t) t.stop();
     location.href = "/";
 }
 
@@ -947,16 +1236,40 @@ $("cam").addEventListener("click", () => setCamera(!mine.cam));
 $("screen").addEventListener("click", () => setScreen(!mine.screen));
 $("who").addEventListener("click", openKeys);
 $("keys-done").addEventListener("click", () => { $("keys").hidden = true; });
-const openPrefs = () => { $("prefs").hidden = false; reportUsage(); };
+const openPrefs = () => { $("prefs").hidden = false; reportUsage(); refreshDevices(); };
 $("settings").addEventListener("click", openPrefs);
-$("pill").addEventListener("click", openPrefs);
+// The room name is the way into the numbers: what you send, what you get.
+$("pill").addEventListener("click", () => { $("stats").hidden = false; $("stats-body").textContent = "Measuring\u2026"; });
+$("stats-done").addEventListener("click", () => { $("stats").hidden = true; });
+$("copy-link").addEventListener("click", copyLink);
+$("hint-copy").addEventListener("click", copyLink);
+$("check-go").addEventListener("click", startCheck);
+
+// Device choices. Each takes effect at once if the thing is in use.
+$("pref-mic").addEventListener("change", (e) => { choose("audioinput", e.target.value); if (me && !myMeta.muted) setMic(true); });
+$("pref-camdev").addEventListener("change", (e) => { choose("videoinput", e.target.value); swapCamera(); });
+$("pref-spk").addEventListener("change", (e) => {
+    choose("audiooutput", e.target.value);
+    for (const it of pulls.values()) if (it.audio) sendTo(it.audio);
+});
+$("check-mic").addEventListener("change", (e) => { choose("audioinput", e.target.value); startCheck(); });
+$("check-cam").addEventListener("change", (e) => { choose("videoinput", e.target.value); startCheck(); });
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener("devicechange", refreshDevices);
+}
+$("pref-sounds").value = pref("sounds", "on");
+$("pref-sounds").addEventListener("change", (e) => setPref("sounds", e.target.value));
+for (const [id, key] of [["start-mic", "start.mic"], ["start-cam", "start.cam"]]) {
+    $(id).checked = pref(key, "") === "1";
+    $(id).addEventListener("change", (e) => setPref(key, e.target.checked ? "1" : ""));
+}
 $("prefs-done").addEventListener("click", () => { $("prefs").hidden = true; });
 $("leave").addEventListener("click", leave);
-for (const id of ["keys", "prefs"]) {
+for (const id of ["keys", "prefs", "stats"]) {
     $(id).addEventListener("click", (e) => { if (e.target === $(id)) $(id).hidden = true; });
 }
 addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { $("keys").hidden = true; $("prefs").hidden = true; }
+    if (e.key === "Escape") { $("keys").hidden = true; $("prefs").hidden = true; $("stats").hidden = true; }
 });
 $("pref-cam").value = pref("cam", "high");
 $("pref-screen").value = pref("screen", "motion");

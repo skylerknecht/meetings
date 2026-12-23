@@ -22,6 +22,8 @@ No build step. The repository deploys as it is.
 | `public/js/framecrypt.js` | Seals one encoded frame, leaving the few bytes the SFU must read. |
 | `public/js/e2ee-worker.js` | Runs the sealing on every frame sent and received. |
 | `public/js/denoise.js`, `public/js/worklets/denoise.js` | RNNoise noise removal between the microphone and the connection. |
+| `public/js/devices.js` | Microphone, camera and speaker choice, remembered, with a fallback when a device is gone. |
+| `public/js/meter.js`, `public/js/sounds.js` | The mic level bar before joining; the join and leave chimes. |
 | `public/vendor/rnnoise.wasm` | The RNNoise binary. See `public/vendor/README.md`. |
 | `test/` | `npm test`: frame encryption and the key exchange between two people. |
 
@@ -49,6 +51,15 @@ npm run dev
 - **Camera**: three simulcast layers named `a` (full), `b` (half), `c` (quarter). Each viewer asks for the most its tile can use and lets the SFU step down the alphabet when bandwidth is short (`priorityOrdering: asciibetical`). Under load the camera keeps frame rate and gives up resolution.
 - **Screen share**: one layer, up to 60 fps and 8 Mbps. Smooth keeps frame rate; Sharp keeps resolution. The picker hides the call's own tab and offers tab switching.
 
+## In the call
+
+- **Before joining**: an optional check shows your camera and a microphone level bar, lets you pick devices, and lets you choose to join with either already on.
+- **Speaking**: a green outline on whoever is talking, read from the connection's own audio levels.
+- **People**: per-person volume and "mute for me", remembered by that person's code. Copy invite link.
+- **Settings**: microphone, speaker and camera pickers (changes apply live), a microphone level bar, noise removal, join and leave sounds.
+- **Statistics**: click the room name. Shows what you send per layer and what you receive per person: resolution, frame rate, bitrate, loss, and frames that failed to decrypt.
+- **Screen share sound**: a shared tab's or window's audio is sent alongside the picture when the browser offers it.
+
 ## Staying in a meeting
 
 A tab that is in a meeting remembers it (sessionStorage). Any reload, whether a manual refresh, an update or a rejoin after a dropped connection, goes straight back into the room with the microphone and camera as they were. Leave clears it; closing the tab clears it.
@@ -68,4 +79,4 @@ Settings shows how much of Cloudflare's monthly 1,000 GB Realtime allowance has 
 - **No replay protection on media frames.** A relay could re-send an old frame; it cannot forge or read one.
 - **The page is served by the same Worker it hides media from.** Whoever controls the deployment can ship a build that leaks keys. That is the limit of doing this in a web page.
 - **The Realtime proxy is not authenticated.** It only accepts same-origin requests and five call shapes, but anyone who can load the page can open sessions against your quota.
-- Not built yet: games, chat, per-person volume, device pickers, a statistics panel.
+- Not built yet: games, chat, TURN, H.264.
