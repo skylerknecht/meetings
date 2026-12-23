@@ -186,6 +186,13 @@ async function onWelcome(m) {
         if ([...people.keys()].some((uid) => knownPeer(uid) && !isTrusted(uid))) openKeys();
     }, 1200);
     if (resume && resume.cam) setCamera(true);
+    if (resume && resume.mic) setMic(true);
+    try {
+        if (sessionStorage.getItem(`${RESUME}.shared`)) {
+            sessionStorage.removeItem(`${RESUME}.shared`);
+            toast("Updated. Your screen share ended; press Share to start it again.", 9000);
+        }
+    } catch (e) { /* fine */ }
 }
 
 function onJoined(p) {
@@ -487,7 +494,6 @@ async function setMic(on) {
     myMeta.muted = !on;
     room.meta({ muted: myMeta.muted });
     paint();
-    takeUpdate();
 }
 
 async function setCamera(on) {
@@ -552,7 +558,6 @@ async function setScreen(on) {
         room.meta({ s: myMeta.s });
     } catch (err) { fatal(err); }
     paint();
-    takeUpdate();
 }
 
 function deviceError(what, err) {
@@ -794,12 +799,15 @@ function onConnection(state) {
     if (state === "failed") reconnect("The media connection failed.");
 }
 
-// Back into the same room after a reload. The camera comes back as it was;
-// the microphone comes back muted, because that is the safe way to be wrong
-// about it.
-function reloadIntoRoom() {
+// Back into the same room after a reload, with the camera as it was. The
+// microphone is carried across only when asked: an update keeps you as you
+// were, but a reload because something BROKE brings you back muted, which is
+// the safe way to be wrong about it.
+function reloadIntoRoom(keepMic) {
     try {
-        sessionStorage.setItem(RESUME, JSON.stringify({ room: roomName, name: me.name, cam: !!mine.cam }));
+        sessionStorage.setItem(RESUME, JSON.stringify({
+            room: roomName, name: me.name, cam: !!mine.cam, mic: !!keepMic && !myMeta.muted,
+        }));
     } catch (e) { /* lands on the join form instead */ }
     location.reload();
 }
@@ -818,7 +826,7 @@ function reconnect(why) {
     if (tries.length >= 4) { toast("Could not stay connected. Reload to try again.", 60000); return; }
     tries.push(now);
     try { sessionStorage.setItem(`${RESUME}.tries`, JSON.stringify(tries)); } catch (e) { /* fine */ }
-    setTimeout(reloadIntoRoom, 1200);
+    setTimeout(() => reloadIntoRoom(false), 1200);
 }
 
 // ------------------------------------------------------------------- updates
@@ -827,29 +835,23 @@ function reconnect(why) {
 // old ones. The person least likely to notice is the one in a call, which is
 // usually who the fix was for. So the page asks the Worker which deployment
 // it is, once a minute and whenever the tab comes back to the front, and
-// reloads into the same room when the answer changes.
+// reloads into the same room the moment the answer changes -- whatever you
+// are doing. You come back as you were: muted or unmuted, camera on or off.
 //
-// NOT WHILE YOU ARE LIVE. A reload drops you from the call for a couple of
-// seconds, mutes you, and ends a screen share that only you can restart. So
-// an unmuted or sharing tab waits: it says an update is ready and takes it
-// the moment you mute or stop sharing. Everybody else updates at once.
+// THE ONE THING THAT CANNOT COME BACK is a screen share. A browser will not
+// start one without you choosing what to share, so an update ends it and says
+// so afterwards.
 
 const VERSION_EVERY = 60_000;
 let myVersion = "";
-let updateReady = false;
-
-const liveNow = () => !myMeta.muted || !!mine.screen;
 
 function takeUpdate() {
-    if (!updateReady || reconnecting) return;
+    if (reconnecting) return;
     if (!me) { location.reload(); return; }          // not in a call: just take it
-    if (liveNow()) {
-        toast("A new version is ready. It loads when you mute or stop sharing.", 8000);
-        return;
-    }
     reconnecting = true;
+    try { if (mine.screen) sessionStorage.setItem(`${RESUME}.shared`, "1"); } catch (e) { /* fine */ }
     toast("Updating to the new version\u2026", 5000);
-    setTimeout(reloadIntoRoom, 800);
+    setTimeout(() => reloadIntoRoom(true), 600);
 }
 
 async function checkVersion() {
@@ -860,7 +862,7 @@ async function checkVersion() {
         const { id } = await res.json();
         if (!id) return;
         if (!myVersion) { myVersion = id; return; }
-        if (id !== myVersion) { updateReady = true; takeUpdate(); }
+        if (id !== myVersion) takeUpdate();
     } catch (e) { /* offline; asked again in a minute */ }
 }
 

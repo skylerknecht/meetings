@@ -43,7 +43,7 @@ npm run dev
 
 ## Updates
 
-Open tabs ask the Worker which deployment it is once a minute and when they return to the foreground. When it changes they reload into the same room, with the camera restored and the microphone muted. A tab that is unmuted or sharing a screen waits until it is not.
+Open tabs ask the Worker which deployment it is once a minute and when they return to the foreground. When it changes they reload into the same room at once, keeping the microphone and camera as they were. A screen share cannot be restarted without the person choosing what to share, so it ends and the app says so.
 
 ## Usage meter
 
