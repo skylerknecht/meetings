@@ -363,6 +363,15 @@ function desired() {
     return out;
 }
 
+// Everything we are watching, forgotten. Used with sfu.resetSub(), which
+// forgets it at the other end.
+function dropAllPulls() {
+    for (const it of pulls.values()) detach(it);
+    pulls.clear();
+}
+
+let pullFailures = 0;
+
 async function reconcile() {
     if (!sfu || !sfu.ready) return;
     if (reconciling) { reconcileAgain = true; return; }
@@ -377,7 +386,13 @@ async function reconcile() {
             detach(it);
             if (it.mid) closing.push(it.mid);
         }
-        if (closing.length) await sfu.unpull(closing);
+        if (closing.length) {
+            // Nothing left to watch: do not close the last tracks one by one,
+            // replace the connection. An emptied connection cannot be pulled
+            // on again -- see resetSub().
+            if (!pulls.size) await sfu.resetSub();
+            else await sfu.unpull(closing);
+        }
 
         const opening = [];
         for (const [key, w] of want) {
@@ -396,9 +411,24 @@ async function reconcile() {
             }
             for (const it of opening) if (!failed.includes(it)) retries.delete(it.key);
         }
+        pullFailures = 0;
     } catch (err) {
+        // A negotiation went wrong. Whatever state the watch connection is in
+        // now, nothing in `pulls` can be trusted to match it -- and leaving
+        // entries there is how somebody stays silent for the rest of a call,
+        // because they look like they are already being fetched. So: new
+        // connection, empty list, and work it out again from the top.
         console.error(err);
-        toast(`Media: ${err.message}`, 6000);
+        pullFailures++;
+        dropAllPulls();
+        try { await sfu.resetSub(); } catch (e) { console.error(e); }
+        if (pullFailures <= 3) {
+            setTimeout(reconcile, 500 * pullFailures);
+        } else {
+            toast(`Could not receive media: ${err.message}`, 8000);
+            // Stop hammering, but do not stop for good.
+            setTimeout(() => { pullFailures = 0; reconcile(); }, 15000);
+        }
     } finally {
         reconciling = false;
         if (reconcileAgain) { reconcileAgain = false; reconcile(); }

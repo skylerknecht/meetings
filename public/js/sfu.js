@@ -127,10 +127,18 @@ export class Sfu extends EventTarget {
 
     async start() {
         [this.pub, this.sub] = await Promise.all([this.open(), this.open()]);
-        const report = () => this.dispatchEvent(new CustomEvent("state", { detail: this.state() }));
-        this.pub.pc.addEventListener("connectionstatechange", report);
-        this.sub.pc.addEventListener("connectionstatechange", report);
-        this.sub.pc.addEventListener("track", (e) => {
+        this.pub.pc.addEventListener("connectionstatechange", () => this.report());
+        this.wireSub();
+        return this.pub.sessionId;
+    }
+
+    report() { this.dispatchEvent(new CustomEvent("state", { detail: this.state() })); }
+
+    wireSub() {
+        const link = this.sub;
+        link.pc.addEventListener("connectionstatechange", () => { if (this.sub === link) this.report(); });
+        link.pc.addEventListener("track", (e) => {
+            if (this.sub !== link) return;
             const want = this.expected.get(e.transceiver.mid);
             if (!want) return;
             this.expected.delete(e.transceiver.mid);
@@ -139,7 +147,26 @@ export class Sfu extends EventTarget {
                 detail: { ...want, mid: e.transceiver.mid, track: e.track },
             }));
         });
-        return this.pub.sessionId;
+    }
+
+    // Throw the watch connection away and start a clean one. Everything that
+    // was being watched is gone with it; the caller pulls again.
+    //
+    // Two reasons this exists. A watch connection whose every track has been
+    // closed is left with an EMPTY bundle, and the SFU's next offer on it has
+    // no BUNDLE group at all, which the browser refuses ("max-bundle configured
+    // but session description has no BUNDLE group") -- seen the first time the
+    // only other person in a room left and came back. And more generally: a
+    // watch connection holds nothing we cannot ask for again, so when one is
+    // in a state we do not understand, replacing it is cheaper and far more
+    // certain than repairing it.
+    async resetSub() {
+        const old = this.sub;
+        this.expected.clear();
+        this.sub = await this.open();
+        this.wireSub();
+        try { if (old) old.pc.close(); } catch (e) { /* closed */ }
+        this.report();
     }
 
     // One word for both connections. The watch side is "new" until there is
