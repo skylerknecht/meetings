@@ -101,6 +101,12 @@ export default {
             if (request.headers.get("upgrade") !== "websocket") {
                 return new Response("expected a websocket", { status: 426 });
             }
+            // Browsers send Origin on a WebSocket handshake. Another site's
+            // page must not be able to open a room socket from a visitor's
+            // browser; a non-browser client sends none and is not stopped by
+            // this, which is what room admission would be for.
+            const origin = request.headers.get("origin");
+            if (origin && origin !== url.origin) return new Response("forbidden", { status: 403 });
             return env.ROOMS.get(env.ROOMS.idFromName(room)).fetch(request);
         }
         // Which deployment is answering. Changes on every deploy; a tab that

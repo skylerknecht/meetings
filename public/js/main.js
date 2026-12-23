@@ -136,9 +136,16 @@ function showJoinError(why) {
     $("join-error").textContent = why;
     $("join-error").hidden = false;
     $("join-go").disabled = false;
+    joining = false;
 }
 
+// One join at a time. The button is disabled while one is under way, but Enter
+// in the name field is not a button, and a second join on top of the first
+// leaves two room sockets and two workers with the page pointing at one.
+let joining = false;
+
 async function join() {
+    if (joining || me) return;
     const wanted = cleanRoom($("join-room").value);
     const name = $("join-name").value.trim();
     if (!wanted) { showJoinError("Enter a room name: letters, numbers and dashes."); $("join-room").focus(); return; }
@@ -150,6 +157,10 @@ async function join() {
     $("join-room").value = wanted;
     $("join-error").hidden = true;
     $("join-go").disabled = true;
+    joining = true;
+    // Whatever an earlier attempt that failed left behind.
+    if (room) { try { room.leave(); } catch (e) { /* gone */ } room = null; }
+    if (worker) { try { worker.terminate(); } catch (e) { /* gone */ } worker = null; }
     setPref("name", name);
     // This is the click the browser needs before it will play a sound.
     primeSounds();
@@ -552,7 +563,7 @@ async function reconcile() {
         const opening = [];
         for (const [key, w] of want) {
             if (pulls.has(key)) continue;
-            if (w.kind === "video") w.rid = ridFor(`${w.uid}:${w.role}`);
+            if (w.kind === "video") w.rid = w.applied = ridFor(`${w.uid}:${w.role}`);
             pulls.set(key, w);
             opening.push(w);
         }
@@ -562,7 +573,10 @@ async function reconcile() {
                 pulls.delete(it.key);
                 const n = (retries.get(it.key) || 0) + 1;
                 retries.set(it.key, n);
-                if (n <= 8) setTimeout(reconcile, 750 * n);
+                // Quick at first, then slow and for as long as it takes: a
+                // person whose media we never fetch must not stay silent for
+                // the rest of the call because a budget ran out.
+                setTimeout(reconcile, n <= 8 ? 750 * n : 15000);
             }
             for (const it of opening) if (!failed.includes(it)) retries.delete(it.key);
         }
@@ -649,27 +663,41 @@ async function setMic(on) {
     if (!mine.mic) return;
     if (on) {
         const mode = pref("noise", "strong");
-        stopMicCapture();
+        // The new microphone is opened BEFORE the old one is let go. This
+        // runs on unmute, but also on a change of device or noise setting
+        // while live -- and if that request fails, the person must be left
+        // either still talking through the old one or visibly muted, never
+        // shown as live with nothing behind it.
+        let track;
         try {
             const stream = await capture("audioinput", {
                 echoCancellation: true, autoGainControl: true,
                 noiseSuppression: mode === "standard",
                 voiceIsolation: mode === "standard",
             });
-            mine.micTrack = stream.getAudioTracks()[0];
-        } catch (err) { toast(deviceError("microphone", err)); return; }
+            track = stream.getAudioTracks()[0];
+        } catch (err) {
+            toast(deviceError("microphone", err));
+            if (mine.micTrack && mine.micTrack.readyState === "live") return;   // still on the old one
+            return setMic(false);
+        }
+        const old = { track: mine.micTrack, clean: mine.micClean };
+        mine.micTrack = track;
+        mine.micClean = null;
         // Unplugged mid-call. Say so and go quiet, rather than looking live
         // while sending nothing.
-        mine.micTrack.addEventListener("ended", () => {
-            if (!myMeta.muted) { toast("Your microphone disconnected."); setMic(false); }
+        track.addEventListener("ended", () => {
+            if (mine.micTrack === track && !myMeta.muted) { toast("Your microphone disconnected."); setMic(false); }
         });
-        let sending = mine.micTrack;
+        let sending = track;
         if (mode === "strong") {
-            mine.micClean = await denoise(mine.micTrack);
+            mine.micClean = await denoise(track);
             if (mine.micClean) sending = mine.micClean.track;
             else toast("Strong noise removal is not available here; using the microphone as it is.", 6000);
         }
         await mine.mic.sender.replaceTrack(sending);
+        if (old.clean) old.clean.stop();
+        if (old.track) old.track.stop();
         refreshDevices();            // names appear once the mic has been granted
     } else {
         await mine.mic.sender.replaceTrack(null);
@@ -689,7 +717,23 @@ async function openCamera() {
     return { track, q };
 }
 
+// Capture and publication are two steps, and either can fail or be overtaken:
+// the publish can be refused after the camera is already on, the camera can
+// be unplugged while the publish is in flight, the button can be pressed
+// again. In every one of those the camera must end up OFF, light included,
+// unless it is truly being sent.
+let camBusy = false, camStop = false;
+
 async function setCamera(on) {
+    if (camBusy) { if (!on) camStop = true; return; }
+    camBusy = true;
+    camStop = false;
+    try { await switchCamera(on); } finally { camBusy = false; }
+    const dead = !mine.camTrack || mine.camTrack.readyState === "ended";
+    if (on && mine.cam && (camStop || dead)) { camStop = false; await setCamera(false); }
+}
+
+async function switchCamera(on) {
     if (on === !!mine.cam) return;
     try {
         if (on) {
@@ -697,8 +741,13 @@ async function setCamera(on) {
             try { got = await openCamera(); }
             catch (err) { toast(deviceError("camera", err)); return; }
             mine.camTrack = got.track;
-            // A face that stutters reads worse than a face that softens.
-            mine.cam = await sfu.push("video", mine.camTrack, got.q.layers, "maintain-framerate");
+            try {
+                mine.cam = await sfu.push("video", mine.camTrack, got.q.layers, "maintain-framerate");
+            } catch (err) {
+                got.track.stop();
+                mine.camTrack = null;
+                throw err;
+            }
             myMeta.v = mine.cam.trackName;
             applyLayers("cam", true);    // start with only what is being watched
             refreshDevices();
@@ -716,8 +765,6 @@ async function setCamera(on) {
     paint();
 }
 
-// A different camera, without leaving and re-entering everybody's screen: the
-// new picture is swapped into the stream that is already being sent.
 async function swapCamera() {
     if (!mine.cam) return;
     let got;
@@ -796,14 +843,31 @@ async function screenToVp8(why, forGood) {
         if (why) toast(why, 6000);
     } catch (err) { fatal(err); } finally { recoding = false; }
     cpuSince = 0;
+    if (mine.screen && (screenStop || screenDead())) { screenStop = false; setScreen(false); }
 }
 
 function checkScreenCodec() {
     if (mine.screen && mine.screenCodec === "av1" && screenCodec() !== "av1") screenToVp8("");
 }
 
+// Starting a share takes a while: a picker, then a negotiation. In that time
+// the person can press the button again, or the browser's own "Stop sharing"
+// bar can end the capture. Neither may be lost, or the app ends up showing a
+// share that is not there -- so a stop that arrives mid-start is remembered
+// and carried out the moment the start finishes.
+let screenBusy = false, screenStop = false;
+const screenDead = () => !mine.screenTrack || mine.screenTrack.readyState === "ended";
+
 async function setScreen(on) {
-    if (on === !!mine.screen || recoding) return;
+    if (screenBusy || recoding) { if (!on) screenStop = true; return; }
+    screenBusy = true;
+    screenStop = false;
+    try { await switchScreen(on); } finally { screenBusy = false; }
+    if (on && mine.screen && (screenStop || screenDead())) { screenStop = false; await setScreen(false); }
+}
+
+async function switchScreen(on) {
+    if (on === !!mine.screen) return;
     try {
         if (on) {
             if (!navigator.mediaDevices.getDisplayMedia) { toast("This browser cannot share a screen."); return; }
@@ -846,7 +910,13 @@ async function setScreen(on) {
             // The browser's own "Stop sharing" bar is where most people stop.
             mine.screenTrack.addEventListener("ended", () => setScreen(false));
             mine.screenHint = hint;
-            await publishScreen(screenCodec());
+            try { await publishScreen(screenCodec()); } catch (err) {
+                // Refused: let go of the capture, or the browser keeps showing
+                // "sharing your screen" for a share nobody is getting.
+                for (const t of stream.getTracks()) t.stop();
+                mine.screenTrack = mine.screenAudioTrack = null;
+                throw err;
+            }
             if (mine.screenAudioTrack) {
                 mine.screenAudio = await sfu.push("audio", mine.screenAudioTrack, [{ maxBitrate: 128_000 }]);
                 myMeta.sa = mine.screenAudio.trackName;
@@ -1041,8 +1111,18 @@ function scheduleLayers() {
     layerTimer = setTimeout(() => {
         for (const it of pulls.values()) {
             if (it.kind !== "video" || !it.mid) continue;
-            const rid = ridFor(`${it.uid}:${it.role}`);
-            if (rid !== it.rid) { it.rid = rid; sfu.prefer(it, rid); }
+            // rid is what we WANT (and tell the publisher, who has to switch
+            // the layer on before anyone can have it); applied is what the
+            // SFU has confirmed. A request that fails is asked again, not
+            // remembered as done.
+            const rid = it.rid = ridFor(`${it.uid}:${it.role}`);
+            if (rid === it.applied || it.asking) continue;
+            it.asking = true;
+            sfu.prefer(it, rid).then((ok) => {
+                it.asking = false;
+                if (ok) it.applied = rid;
+                if (!ok || it.rid !== rid) setTimeout(scheduleLayers, ok ? 0 : 2000);
+            });
         }
         tellWants();
     }, 400);
@@ -1301,7 +1381,13 @@ async function refreshDevices() {
 let checked = false;              // was the check opened this visit
 const check = { cam: null, mic: null, meter: null, timer: 0 };
 
+// Counts every start and stop. A device request can take seconds -- there may
+// be a permission prompt up -- and Join can be clicked in the meantime; what
+// such a request returns afterwards belongs to nobody and is switched off.
+let checkRun = 0;
+
 function stopCheck() {
+    checkRun++;
     clearInterval(check.timer);
     if (check.meter) check.meter.stop();
     for (const t of [check.cam, check.mic]) if (t) t.stop();
@@ -1311,22 +1397,34 @@ function stopCheck() {
 
 async function startCheck() {
     stopCheck();
+    const run = checkRun;
+    const stale = (track) => { if (run === checkRun) return false; track.stop(); return true; };
     checked = true;
     $("check").hidden = false;
     $("check-go").hidden = true;
     try {
-        check.mic = (await capture("audioinput", { echoCancellation: true, autoGainControl: true, noiseSuppression: true }))
+        const mic = (await capture("audioinput", { echoCancellation: true, autoGainControl: true, noiseSuppression: true }))
             .getAudioTracks()[0];
+        if (stale(mic)) return;
+        check.mic = mic;
         check.meter = meter(check.mic);
         check.timer = setInterval(() => {
             $("check-level").style.width = `${Math.round(check.meter.level() * 100)}%`;
         }, 80);
-    } catch (err) { showJoinError(deviceError("microphone", err)); $("join-go").disabled = false; }
+    } catch (err) {
+        if (run !== checkRun) return;
+        showJoinError(deviceError("microphone", err)); $("join-go").disabled = false;
+    }
     try {
-        check.cam = (await capture("videoinput", { width: { ideal: 1280 }, height: { ideal: 720 } })).getVideoTracks()[0];
+        const cam = (await capture("videoinput", { width: { ideal: 1280 }, height: { ideal: 720 } })).getVideoTracks()[0];
+        if (stale(cam)) return;
+        check.cam = cam;
         $("check-video").srcObject = new MediaStream([check.cam]);
         $("check-none").hidden = true;
-    } catch (err) { $("check-none").hidden = false; $("check-none").textContent = deviceError("camera", err); }
+    } catch (err) {
+        if (run !== checkRun) return;
+        $("check-none").hidden = false; $("check-none").textContent = deviceError("camera", err);
+    }
     refreshDevices();
 }
 
@@ -1378,22 +1476,33 @@ function paintUsage() {
     }
 }
 
+// One report at a time, and each acknowledges exactly the reading it sent:
+// the counter keeps moving while a request is in flight, and crediting
+// whatever it says on return would skip the bytes in between.
+let reporting = false;
+let inFlight = 0;                 // a reading sent and not yet acknowledged
+
 async function reportUsage() {
-    callBytes = await received();
-    const delta = callBytes - reported;
+    if (reporting) return;
+    reporting = true;
     try {
+        const snapshot = await received();
+        callBytes = Math.max(callBytes, snapshot);
+        const delta = snapshot - reported;
+        if (delta > 0) inFlight = snapshot;
         const res = delta > 0
             ? await fetch("/api/usage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ bytes: delta }) })
             : await fetch("/api/usage");
-        if (res.ok) { usage = await res.json(); if (delta > 0) reported = callBytes; }
-    } catch (e) { /* offline; the next report carries it */ }
+        if (res.ok) { usage = await res.json(); if (delta > 0) reported = snapshot; }
+    } catch (e) { /* offline; the next report carries it */ } finally { reporting = false; inFlight = 0; }
     paintUsage();
 }
 
 // The last stretch of a call, sent as the tab goes away. A beacon, because a
 // normal request is cancelled when the page unloads.
 addEventListener("pagehide", () => {
-    const delta = callBytes - reported;
+    // Not what a report already on its way is carrying.
+    const delta = callBytes - Math.max(reported, inFlight);
     if (delta > 0) {
         reported = callBytes;
         navigator.sendBeacon("/api/usage", new Blob([JSON.stringify({ bytes: delta })], { type: "application/json" }));
@@ -1508,8 +1617,9 @@ $("join-go").addEventListener("click", join);
 $("join-room").addEventListener("keydown", (e) => { if (e.key === "Enter") $("join-name").focus(); });
 $("join-name").addEventListener("keydown", (e) => { if (e.key === "Enter") join(); });
 $("mic").addEventListener("click", () => setMic(myMeta.muted));
-$("cam").addEventListener("click", () => setCamera(!mine.cam));
-$("screen").addEventListener("click", () => setScreen(!mine.screen));
+$("cam").addEventListener("click", () => setCamera(camBusy ? false : !mine.cam));
+// Pressed again while a share is still starting means "never mind".
+$("screen").addEventListener("click", () => setScreen(screenBusy ? false : !mine.screen));
 $("who").addEventListener("click", openKeys);
 $("keys-done").addEventListener("click", () => { $("keys").hidden = true; });
 const openPrefs = () => { $("prefs").hidden = false; reportUsage(); refreshDevices(); };
@@ -1589,6 +1699,8 @@ globalThis.meetingsDebug = () => {
         wants: { cam: Object.fromEntries(wants.cam), screen: Object.fromEntries(wants.screen) },
         told: Object.fromEntries(told),
         away,
+        mic: { muted: myMeta.muted, live: !!(mine.mic && mine.mic.sender.track && mine.mic.sender.track.readyState === "live") },
+        sharing: !!mine.screen, sharedAs: myMeta.s,
         screenCodec: mine.screen ? mine.screenCodec : "",
         av1: { ...AV1, off: av1Off },
         pulls: [...pulls.values()].map((it) => [it.key, it.rid || "", !!it.track, it.codec || ""]),

@@ -42,12 +42,27 @@ const SCRIPTED = typeof RTCRtpScriptTransform === "function";
 export const e2eeSupported = () => SCRIPTED
     || (typeof RTCRtpSender !== "undefined" && "createEncodedStreams" in RTCRtpSender.prototype);
 
+// Every request has a deadline. They are made one at a time per connection
+// (Link.lock), so one that never answers would otherwise hold up every mute,
+// camera and share behind it for good.
+const DEADLINE = 15000;
+
 async function call(method, path, body) {
-    const res = await fetch(`${API}/${path}`, {
-        method,
-        headers: { "content-type": "application/json" },
-        body: body ? JSON.stringify(body) : undefined,
-    });
+    const short = path.replace(/^sessions\/[a-f0-9]+\//, "");
+    let res;
+    try {
+        res = await fetch(`${API}/${path}`, {
+            method,
+            headers: { "content-type": "application/json" },
+            body: body ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(DEADLINE),
+        });
+    } catch (err) {
+        if (err && (err.name === "TimeoutError" || err.name === "AbortError")) {
+            throw new Error(`${short}: no answer from the media server after ${DEADLINE / 1000} seconds`);
+        }
+        throw err;
+    }
     let data = null;
     try { data = await res.json(); } catch (e) { /* not json */ }
     if (!res.ok || !data || data.errorCode) {
@@ -83,6 +98,12 @@ export function av1Support() {
         catch (e) { return false; }
     };
     return { send: has(RTCRtpSender), recv: has(RTCRtpReceiver) };
+}
+
+async function transportBytes(pc) {
+    let n = 0;
+    for (const r of (await pc.getStats()).values()) if (r.type === "transport") n += r.bytesReceived || 0;
+    return n;
 }
 
 // How we ask for a camera's simulcast layer.
@@ -139,6 +160,7 @@ export class Sfu extends EventTarget {
         this.worker = worker;
         this.pub = null;          // what we send
         this.sub = null;          // what we watch
+        this.retired = 0;         // bytes received on watch connections since replaced
         // mid -> { uid, kind, key } for tracks we asked for, filled in just
         // before the offer that creates them is applied, so the track event
         // can attach the right transform before the first frame.
@@ -201,6 +223,9 @@ export class Sfu extends EventTarget {
         this.expected.clear();
         this.sub = await this.open();
         this.wireSub();
+        // Its byte count goes with it unless it is written down first, and
+        // the usage meter would then lose everything received so far.
+        try { if (old) this.retired += await transportBytes(old.pc); } catch (e) { /* closed */ }
         try { if (old) old.pc.close(); } catch (e) { /* closed */ }
         this.report();
     }
@@ -212,18 +237,15 @@ export class Sfu extends EventTarget {
         const b = this.sub ? this.sub.pc.connectionState : "closed";
         if (a === "failed" || b === "failed") return "failed";
         if (a === "disconnected" || b === "disconnected") return "disconnected";
+        // Sending works but what we asked to watch is still on its way.
+        if (a === "connected" && b === "connecting") return "connecting";
         return a;
     }
 
     // Bytes received on both connections, for the usage meter.
     async received() {
-        let n = 0;
-        for (const link of [this.pub, this.sub]) {
-            if (!link) continue;
-            for (const r of (await link.pc.getStats()).values()) {
-                if (r.type === "transport") n += r.bytesReceived || 0;
-            }
-        }
+        let n = this.retired;
+        for (const link of [this.pub, this.sub]) if (link) n += await transportBytes(link.pc);
         return n;
     }
 
@@ -299,6 +321,12 @@ export class Sfu extends EventTarget {
                     sessionDescription: { type: "offer", sdp: pc.localDescription.sdp },
                     tracks: [{ location: "local", mid: tr.mid, trackName }],
                 });
+                // The request can succeed while this one track is refused.
+                // Checked before the answer is applied, so a refusal rolls
+                // back like any other failure and nothing is advertised to
+                // the room that the SFU does not have.
+                const got = (res.tracks || []).find((t) => t.trackName === trackName || t.mid === tr.mid);
+                if (got && got.errorCode) throw new Error(`tracks/new: ${got.errorDescription || got.errorCode}`);
                 await pc.setRemoteDescription(res.sessionDescription);
             };
             try { await negotiate(); } catch (err) {
@@ -306,7 +334,17 @@ export class Sfu extends EventTarget {
                 // The slot is kept and offered again as VP8: a slot that has
                 // been offered once cannot be cleanly taken back out, and a
                 // dead one would ride along in every offer after this.
-                if (codec !== "av1") throw err;
+                if (codec !== "av1") {
+                    // Nothing else to try. The slot cannot be taken back out
+                    // of the connection, but it can be emptied and switched
+                    // off so it carries nothing in the offers after this one.
+                    try {
+                        if (pc.signalingState !== "stable") await pc.setLocalDescription({ type: "rollback" });
+                        tr.sender.replaceTrack(null);
+                        tr.direction = "inactive";
+                    } catch (e) { /* closed */ }
+                    throw err;
+                }
                 console.warn("AV1 was refused; sending VP8 instead.", err);
                 if (pc.signalingState !== "stable") await pc.setLocalDescription({ type: "rollback" });
                 codec = "vp8";
@@ -366,7 +404,7 @@ export class Sfu extends EventTarget {
                 location: "remote", sessionId: item.sessionId, trackName: item.trackName,
                 mid: item.mid, simulcast: layerChoice(rid),
             }],
-        }).catch(() => { /* the next layout pass asks again */ });
+        }).then(() => true, () => false);
     }
 
     unpush(mids) { return this.shut(this.pub, mids); }
