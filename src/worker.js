@@ -103,6 +103,11 @@ export default {
             }
             return env.ROOMS.get(env.ROOMS.idFromName(room)).fetch(request);
         }
+        // Which deployment is answering. Changes on every deploy; a tab that
+        // sees it change knows it is running old code.
+        if (url.pathname === "/api/version") {
+            return json({ id: (env.CF_VERSION && env.CF_VERSION.id) || "dev" });
+        }
         if (url.pathname === "/api/usage") {
             const origin = request.headers.get("origin");
             if (origin && origin !== url.origin) return json({ errorCode: "forbidden" }, 403);

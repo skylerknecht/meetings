@@ -15,7 +15,7 @@ No build step. The repository deploys as it is.
 |---|---|
 | `src/worker.js` | The whole server: serves the page, forwards five Realtime API calls with the app secret attached, and runs one Durable Object per room (roster and key-exchange relay). Touches no media. |
 | `public/js/main.js` | The interface and the glue between the modules below. |
-| `public/js/sfu.js` | The one peer connection to Cloudflare Realtime: push, pull, close. |
+| `public/js/sfu.js` | Two peer connections to Cloudflare Realtime, one to publish on and one to watch on. |
 | `public/js/room.js` | The room WebSocket. |
 | `public/js/seal.js` | Identity keys, the read-aloud codes, accept and revoke, media key exchange. |
 | `public/js/sframe.js` | SFrame, RFC 9605. |
@@ -40,6 +40,10 @@ npm install
 printf 'CALLS_APP_ID=...\nCALLS_APP_SECRET=...\n' > .dev.vars
 npm run dev
 ```
+
+## Updates
+
+Open tabs ask the Worker which deployment it is once a minute and when they return to the foreground. When it changes they reload into the same room, with the camera restored and the microphone muted. A tab that is unmuted or sharing a screen waits until it is not.
 
 ## Usage meter
 

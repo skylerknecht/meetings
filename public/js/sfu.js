@@ -1,17 +1,32 @@
-// Our one connection to Cloudflare Realtime.
-//
-// Everything we publish and everything we watch rides a single peer
-// connection to the SFU. It is ordinary WebRTC: UDP when the network allows
-// it, congestion control, simulcast, a jitter buffer and a decoder -- all of
-// it the browser's, none of it ours. What is ours is three calls:
+// Our two connections to Cloudflare Realtime: one we publish on, one we watch
+// on. It is ordinary WebRTC: UDP when the network allows it, congestion
+// control, simulcast, a jitter buffer and a decoder -- all of it the
+// browser's, none of it ours. What is ours is four calls:
 //
 //   push(track)      publish something, get back the name others ask for
+//   unpush(mids)     stop publishing it
 //   pull(tracks)     watch something somebody else published
-//   close(mids)      stop either
+//   unpull(mids)     stop watching it
 //
-// EVERY CHANGE TO THE CONNECTION IS AN OFFER AND AN ANSWER, and two of those
-// in flight at once corrupt each other. So every operation goes through one
-// queue, and nothing in this file touches the connection outside it.
+// WHY TWO CONNECTIONS AND NOT ONE. It was one, and it broke on the first real
+// call with a camera. Publishing is negotiated by OUR offer; watching is
+// negotiated by the SFU's offer. On a single connection the two take turns
+// describing the same media sections, and each side numbers RTP header
+// extensions its own way. With simulcast in the mix the SFU's next offer
+// reused an extension id the camera's section had already given to something
+// else, and the browser refused it outright:
+//
+//     RTP extension ID reassignment not supported (collision on active MID 2,
+//     id=1, old_uri=...rtp-stream-id, new_uri=...transport-wide-cc)
+//
+// -- after which the connection was stuck half way through a negotiation and
+// could not publish either. Splitting them means every offer on the publish
+// side is ours and every offer on the watch side is the SFU's, so there is
+// nobody to disagree with. It is also how Cloudflare's own examples do it.
+//
+// EVERY CHANGE TO A CONNECTION IS AN OFFER AND AN ANSWER, and two of those in
+// flight at once corrupt each other. So each connection has one queue, and
+// nothing in this file touches a connection outside it.
 //
 // Frames are sealed on the way out and opened on the way in by e2ee-worker.js.
 // The transform is attached the moment a sender or receiver exists and BEFORE
@@ -53,28 +68,53 @@ function pinVp8(transceiver) {
     } catch (e) { /* a browser without the API negotiates what it likes */ }
 }
 
+// One peer connection, its SFU session, and the queue that serialises every
+// negotiation on it.
+class Link {
+    constructor(sessionId, pc) {
+        this.sessionId = sessionId;
+        this.pc = pc;
+        this.queue = Promise.resolve();
+    }
+
+    lock(fn) {
+        const guarded = async () => {
+            try { return await fn(); } catch (err) {
+                // A negotiation that failed half way leaves the connection
+                // mid-offer, and everything after it fails with "not stable".
+                // Put it back so one bad exchange is one bad exchange.
+                try {
+                    if (this.pc.signalingState !== "stable") {
+                        await this.pc.setLocalDescription({ type: "rollback" });
+                    }
+                } catch (e) { /* nothing to roll back */ }
+                throw err;
+            }
+        };
+        const run = this.queue.then(guarded, guarded);
+        this.queue = run.catch(() => {});
+        return run;
+    }
+}
+
 export class Sfu extends EventTarget {
     constructor(worker) {
         super();
         this.worker = worker;
-        this.pc = null;
-        this.sessionId = "";
-        this.queue = Promise.resolve();
+        this.pub = null;          // what we send
+        this.sub = null;          // what we watch
         // mid -> { uid, kind, key } for tracks we asked for, filled in just
         // before the offer that creates them is applied, so the track event
         // can attach the right transform before the first frame.
         this.expected = new Map();
     }
 
-    lock(fn) {
-        const run = this.queue.then(fn, fn);
-        this.queue = run.catch(() => {});
-        return run;
-    }
+    // The session others pull our tracks from.
+    get sessionId() { return this.pub ? this.pub.sessionId : ""; }
+    get ready() { return !!(this.pub && this.sub); }
 
-    async start() {
+    async open() {
         const { sessionId } = await call("POST", "sessions/new");
-        this.sessionId = sessionId;
         const config = {
             iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
             bundlePolicy: "max-bundle",
@@ -82,11 +122,15 @@ export class Sfu extends EventTarget {
         // Chrome's older API needs to be told up front, and must NOT be told
         // when scripted transforms are in use.
         if (!SCRIPTED) config.encodedInsertableStreams = true;
-        const pc = this.pc = new RTCPeerConnection(config);
-        pc.addEventListener("connectionstatechange", () => {
-            this.dispatchEvent(new CustomEvent("state", { detail: pc.connectionState }));
-        });
-        pc.addEventListener("track", (e) => {
+        return new Link(sessionId, new RTCPeerConnection(config));
+    }
+
+    async start() {
+        [this.pub, this.sub] = await Promise.all([this.open(), this.open()]);
+        const report = () => this.dispatchEvent(new CustomEvent("state", { detail: this.state() }));
+        this.pub.pc.addEventListener("connectionstatechange", report);
+        this.sub.pc.addEventListener("connectionstatechange", report);
+        this.sub.pc.addEventListener("track", (e) => {
             const want = this.expected.get(e.transceiver.mid);
             if (!want) return;
             this.expected.delete(e.transceiver.mid);
@@ -95,7 +139,29 @@ export class Sfu extends EventTarget {
                 detail: { ...want, mid: e.transceiver.mid, track: e.track },
             }));
         });
-        return sessionId;
+        return this.pub.sessionId;
+    }
+
+    // One word for both connections. The watch side is "new" until there is
+    // somebody to watch, which is not a problem and is not reported as one.
+    state() {
+        const a = this.pub ? this.pub.pc.connectionState : "closed";
+        const b = this.sub ? this.sub.pc.connectionState : "closed";
+        if (a === "failed" || b === "failed") return "failed";
+        if (a === "disconnected" || b === "disconnected") return "disconnected";
+        return a;
+    }
+
+    // Bytes received on both connections, for the usage meter.
+    async received() {
+        let n = 0;
+        for (const link of [this.pub, this.sub]) {
+            if (!link) continue;
+            for (const r of (await link.pc.getStats()).values()) {
+                if (r.type === "transport") n += r.bytesReceived || 0;
+            }
+        }
+        return n;
     }
 
     transform(endpoint, options) {
@@ -111,8 +177,8 @@ export class Sfu extends EventTarget {
     // Publish. `track` may be null: the slot is negotiated now and filled
     // later with replaceTrack, which is how unmuting is instant.
     push(kind, track, encodings) {
-        return this.lock(async () => {
-            const pc = this.pc;
+        const { pc, sessionId } = this.pub;
+        return this.pub.lock(async () => {
             const tr = pc.addTransceiver(track || kind, {
                 direction: "sendonly",
                 sendEncodings: encodings || [{}],
@@ -121,7 +187,7 @@ export class Sfu extends EventTarget {
             this.transform(tr.sender, { side: "send", kind });
             const trackName = crypto.randomUUID();
             await pc.setLocalDescription(await pc.createOffer());
-            const res = await call("POST", `sessions/${this.sessionId}/tracks/new`, {
+            const res = await call("POST", `sessions/${sessionId}/tracks/new`, {
                 sessionDescription: { type: "offer", sdp: pc.localDescription.sdp },
                 tracks: [{ location: "local", mid: tr.mid, trackName }],
             });
@@ -135,9 +201,9 @@ export class Sfu extends EventTarget {
     // usually), so the caller can try them again.
     pull(items) {
         if (!items.length) return Promise.resolve([]);
-        return this.lock(async () => {
-            const pc = this.pc;
-            const res = await call("POST", `sessions/${this.sessionId}/tracks/new`, {
+        const { pc, sessionId } = this.sub;
+        return this.sub.lock(async () => {
+            const res = await call("POST", `sessions/${sessionId}/tracks/new`, {
                 tracks: items.map((it) => ({
                     location: "remote",
                     sessionId: it.sessionId,
@@ -156,7 +222,7 @@ export class Sfu extends EventTarget {
             if (res.requiresImmediateRenegotiation) {
                 await pc.setRemoteDescription(res.sessionDescription);
                 await pc.setLocalDescription(await pc.createAnswer());
-                await call("PUT", `sessions/${this.sessionId}/renegotiate`, {
+                await call("PUT", `sessions/${sessionId}/renegotiate`, {
                     sessionDescription: { type: "answer", sdp: pc.localDescription.sdp },
                 });
             }
@@ -166,7 +232,7 @@ export class Sfu extends EventTarget {
 
     // Which simulcast layer of a pulled camera we want. Costs no negotiation.
     prefer(item, rid) {
-        return call("PUT", `sessions/${this.sessionId}/tracks/update`, {
+        return call("PUT", `sessions/${this.sub.sessionId}/tracks/update`, {
             tracks: [{
                 location: "remote", sessionId: item.sessionId, trackName: item.trackName,
                 mid: item.mid, simulcast: { preferredRid: rid },
@@ -174,17 +240,20 @@ export class Sfu extends EventTarget {
         }).catch(() => { /* the next layout pass asks again */ });
     }
 
-    close(mids) {
+    unpush(mids) { return this.shut(this.pub, mids); }
+    unpull(mids) { return this.shut(this.sub, mids); }
+
+    shut(link, mids) {
         mids = mids.filter(Boolean);
-        if (!mids.length) return Promise.resolve();
-        return this.lock(async () => {
-            const pc = this.pc;
-            if (!pc || pc.connectionState === "closed") return;
+        if (!link || !mids.length) return Promise.resolve();
+        const { pc, sessionId } = link;
+        return link.lock(async () => {
+            if (pc.connectionState === "closed") return;
             for (const tr of pc.getTransceivers()) {
                 if (mids.includes(tr.mid)) { try { tr.stop(); } catch (e) { /* stopped */ } }
             }
             await pc.setLocalDescription(await pc.createOffer());
-            const res = await call("PUT", `sessions/${this.sessionId}/tracks/close`, {
+            const res = await call("PUT", `sessions/${sessionId}/tracks/close`, {
                 tracks: mids.map((mid) => ({ mid })),
                 sessionDescription: { type: "offer", sdp: pc.localDescription.sdp },
                 force: false,
@@ -194,7 +263,9 @@ export class Sfu extends EventTarget {
     }
 
     stop() {
-        try { if (this.pc) this.pc.close(); } catch (e) { /* closed */ }
-        this.pc = null;
+        for (const link of [this.pub, this.sub]) {
+            try { if (link) link.pc.close(); } catch (e) { /* closed */ }
+        }
+        this.pub = this.sub = null;
     }
 }

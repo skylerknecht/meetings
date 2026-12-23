@@ -7,6 +7,11 @@ compatibility_date = "2025-09-01"
 # wiping them.
 keep_vars = true
 
+# Gives the Worker the id of the deployment it is running as, which is how
+# open tabs find out a newer one exists (see /api/version).
+[version_metadata]
+binding = "CF_VERSION"
+
 [assets]
 directory = "./public"
 binding = "ASSETS"

@@ -364,7 +364,7 @@ function desired() {
 }
 
 async function reconcile() {
-    if (!sfu || !sfu.pc) return;
+    if (!sfu || !sfu.ready) return;
     if (reconciling) { reconcileAgain = true; return; }
     reconciling = true;
     try {
@@ -377,7 +377,7 @@ async function reconcile() {
             detach(it);
             if (it.mid) closing.push(it.mid);
         }
-        if (closing.length) await sfu.close(closing);
+        if (closing.length) await sfu.unpull(closing);
 
         const opening = [];
         for (const [key, w] of want) {
@@ -457,6 +457,7 @@ async function setMic(on) {
     myMeta.muted = !on;
     room.meta({ muted: myMeta.muted });
     paint();
+    takeUpdate();
 }
 
 async function setCamera(on) {
@@ -477,7 +478,7 @@ async function setCamera(on) {
             if (mine.camTrack) mine.camTrack.stop();
             mine.camTrack = null;
             myMeta.v = "";
-            await sfu.close([mid]);
+            await sfu.unpush([mid]);
         }
         room.meta({ v: myMeta.v });
     } catch (err) { fatal(err); }
@@ -516,11 +517,12 @@ async function setScreen(on) {
             myMeta.s = "";
             dropTile("me:screen");
             if (spot === "me:screen") spot = "";
-            await sfu.close([mid]);
+            await sfu.unpush([mid]);
         }
         room.meta({ s: myMeta.s });
     } catch (err) { fatal(err); }
     paint();
+    takeUpdate();
 }
 
 function deviceError(what, err) {
@@ -698,31 +700,31 @@ let usage = null;                 // the Worker's last answer
 let warned = false;
 
 async function received() {
-    if (!sfu || !sfu.pc) return callBytes;
-    let n = 0;
-    try {
-        for (const r of (await sfu.pc.getStats()).values()) {
-            if (r.type === "transport") n += r.bytesReceived || 0;
-        }
-    } catch (e) { return callBytes; }
-    return Math.max(callBytes, n);
+    if (!sfu || !sfu.ready) return callBytes;
+    try { return Math.max(callBytes, await sfu.received()); } catch (e) { return callBytes; }
 }
 
-const gb = (bytes) => {
+// In the unit that shows it moving. A voice-only minute is a few hundred
+// kilobytes, and printed in gigabytes that is "0.00" for an hour -- which reads
+// as a meter that is broken rather than a call that is cheap.
+const size = (bytes) => {
+    if (bytes < 1e3) return `${Math.round(bytes)} B`;
+    if (bytes < 1e6) return `${(bytes / 1e3).toFixed(0)} KB`;
+    if (bytes < 1e9) return `${(bytes / 1e6).toFixed(1)} MB`;
     const v = bytes / 1e9;
-    return v < 10 ? v.toFixed(2) : v.toFixed(1);
+    return `${v < 10 ? v.toFixed(2) : v.toFixed(1)} GB`;
 };
 
 function paintUsage() {
     if (!usage) return;
     const share = usage.bytes / usage.freeBytes;
-    $("usage-text").textContent = `${gb(usage.bytes)} of ${Math.round(usage.freeBytes / 1e9).toLocaleString()} GB free`;
+    $("usage-text").textContent = `${size(usage.bytes)} of ${Math.round(usage.freeBytes / 1e9).toLocaleString()} GB free`;
     $("usage-bar").style.width = `${Math.min(100, share * 100).toFixed(1)}%`;
     $("usage-bar").parentElement.className = `bar${share >= 1 ? " over" : share >= 0.8 ? " warn" : ""}`;
     $("usage-note").textContent = (usage.usd > 0
         ? `Past the free allowance: about $${usage.usd.toFixed(2)} so far this month. `
         : "Nothing owed so far. ")
-        + `This call: ${gb(callBytes)} GB to you. An estimate counted by the app for ${usage.month}; Cloudflare’s billing page is the real figure.`;
+        + `This call: ${size(callBytes)} to you. An estimate counted by the app for ${usage.month}; Cloudflare’s billing page is the real figure.`;
     if (share >= 0.8 && !warned) {
         warned = true;
         toast(share >= 1 ? "The free Cloudflare allowance for this month is used up. Calls now cost $0.05 per GB."
@@ -758,14 +760,22 @@ function onConnection(state) {
     const pill = $("pill");
     pill.classList.toggle("ok", state === "connected");
     pill.classList.toggle("bad", state === "failed" || state === "disconnected");
-    $("conn-note").textContent = `Connection: ${state}`;
+    $("conn-note").textContent = `Connection: ${state} \u00b7 version ${myVersion.slice(0, 8) || "?"}`;
     if (state === "failed") reconnect("The media connection failed.");
+}
+
+// Back into the same room after a reload. The camera comes back as it was;
+// the microphone comes back muted, because that is the safe way to be wrong
+// about it.
+function reloadIntoRoom() {
+    try {
+        sessionStorage.setItem(RESUME, JSON.stringify({ room: roomName, name: me.name, cam: !!mine.cam }));
+    } catch (e) { /* lands on the join form instead */ }
+    location.reload();
 }
 
 // Rejoin from the top. Keys are bound to the session and the server hands out
 // a new identity per connection, so there is nothing worth patching in place.
-// The camera comes back as it was; the microphone comes back muted, because
-// that is the safe way to be wrong about it.
 let reconnecting = false;
 function reconnect(why) {
     if (reconnecting) return;
@@ -777,12 +787,56 @@ function reconnect(why) {
     tries = tries.filter((t) => now - t < 60_000);
     if (tries.length >= 4) { toast("Could not stay connected. Reload to try again.", 60000); return; }
     tries.push(now);
-    try {
-        sessionStorage.setItem(`${RESUME}.tries`, JSON.stringify(tries));
-        sessionStorage.setItem(RESUME, JSON.stringify({ room: roomName, name: me.name, cam: !!mine.cam }));
-    } catch (e) { /* lands on the join form instead */ }
-    setTimeout(() => location.reload(), 1200);
+    try { sessionStorage.setItem(`${RESUME}.tries`, JSON.stringify(tries)); } catch (e) { /* fine */ }
+    setTimeout(reloadIntoRoom, 1200);
 }
+
+// ------------------------------------------------------------------- updates
+//
+// A deploy replaces the files and every tab already open keeps running the
+// old ones. The person least likely to notice is the one in a call, which is
+// usually who the fix was for. So the page asks the Worker which deployment
+// it is, once a minute and whenever the tab comes back to the front, and
+// reloads into the same room when the answer changes.
+//
+// NOT WHILE YOU ARE LIVE. A reload drops you from the call for a couple of
+// seconds, mutes you, and ends a screen share that only you can restart. So
+// an unmuted or sharing tab waits: it says an update is ready and takes it
+// the moment you mute or stop sharing. Everybody else updates at once.
+
+const VERSION_EVERY = 60_000;
+let myVersion = "";
+let updateReady = false;
+
+const liveNow = () => !myMeta.muted || !!mine.screen;
+
+function takeUpdate() {
+    if (!updateReady || reconnecting) return;
+    if (!me) { location.reload(); return; }          // not in a call: just take it
+    if (liveNow()) {
+        toast("A new version is ready. It loads when you mute or stop sharing.", 8000);
+        return;
+    }
+    reconnecting = true;
+    toast("Updating to the new version\u2026", 5000);
+    setTimeout(reloadIntoRoom, 800);
+}
+
+async function checkVersion() {
+    if (document.hidden) return;
+    try {
+        const res = await fetch("/api/version", { cache: "no-store" });
+        if (!res.ok) return;
+        const { id } = await res.json();
+        if (!id) return;
+        if (!myVersion) { myVersion = id; return; }
+        if (id !== myVersion) { updateReady = true; takeUpdate(); }
+    } catch (e) { /* offline; asked again in a minute */ }
+}
+
+checkVersion();
+setInterval(checkVersion, VERSION_EVERY);
+document.addEventListener("visibilitychange", checkVersion);
 
 function leave() {
     if (room) room.leave();
