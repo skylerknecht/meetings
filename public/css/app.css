@@ -114,3 +114,11 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid #9db7ff; ou
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px;
     padding: 10px 16px; max-width: 90vw;
 }
+
+.usage { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.usage-head { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; color: var(--dim); }
+.usage-head b { color: var(--text); font-weight: 600; }
+.bar { height: 8px; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: var(--green); border-radius: 999px; }
+.bar.warn i { background: var(--amber); }
+.bar.over i { background: var(--red); }

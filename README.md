@@ -41,6 +41,10 @@ printf 'CALLS_APP_ID=...\nCALLS_APP_SECRET=...\n' > .dev.vars
 npm run dev
 ```
 
+## Usage meter
+
+Settings shows how much of Cloudflare's monthly 1,000 GB Realtime allowance has been used, and warns at 80%. Each browser reports what it received and the Worker keeps one total per calendar month (UTC). It is an estimate counted from the outside; the Cloudflare billing page is the real figure.
+
 ## Known limits
 
 - **VP8 only.** The bytes left unencrypted are VP8's. H.264 (hardware encoding) needs NAL-aware sealing and is the next step.

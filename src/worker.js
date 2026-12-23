@@ -14,6 +14,16 @@
 
 const RTC = "https://rtc.live.cloudflare.com/v1/apps";
 
+// The usage meter. Cloudflare bills Realtime on data sent FROM Cloudflare TO
+// browsers, with an allowance each month. Every browser in a call reports how
+// much it received and one Durable Object adds it up, so the app can show how
+// much of the allowance is gone. It is an estimate measured from the outside:
+// the billing page is the authority.
+const METER = "__meter";
+const FREE_BYTES = 1000 * 1e9;      // 1,000 GB included per month
+const USD_PER_GB = 0.05;
+const MAX_REPORT = 5e9;             // one report is ~30s of one person's download
+
 const MAX_MEMBERS = 32;
 const MAX_NAME = 40;
 const MAX_MESSAGE = 16 * 1024;
@@ -93,6 +103,13 @@ export default {
             }
             return env.ROOMS.get(env.ROOMS.idFromName(room)).fetch(request);
         }
+        if (url.pathname === "/api/usage") {
+            const origin = request.headers.get("origin");
+            if (origin && origin !== url.origin) return json({ errorCode: "forbidden" }, 403);
+            // One meter for the whole deployment. Room names cannot contain an
+            // underscore, so this name can never collide with a real room.
+            return env.ROOMS.get(env.ROOMS.idFromName(METER)).fetch(request);
+        }
         if (url.pathname.startsWith("/api/")) return json({ errorCode: "not_found" }, 404);
         if (request.method !== "GET" && request.method !== "HEAD") {
             return new Response("method not allowed", { status: 405 });
@@ -135,8 +152,31 @@ export class Room {
         }
     }
 
+    // Calendar month in UTC. Cloudflare's own billing period may start on a
+    // different day, which is one more reason this is an estimate.
+    async usage(request) {
+        const month = new Date().toISOString().slice(0, 7);
+        const key = `usage:${month}`;
+        let bytes = (await this.ctx.storage.get(key)) || 0;
+        if (request.method === "POST") {
+            let n = 0;
+            try { n = Number((await request.json()).bytes); } catch (e) { /* n stays 0 */ }
+            if (!(n > 0) || n > MAX_REPORT) return json({ errorCode: "bad_report" }, 400);
+            bytes += Math.round(n);
+            await this.ctx.storage.put(key, bytes);
+        } else if (request.method !== "GET") {
+            return json({ errorCode: "method_not_allowed" }, 405);
+        }
+        const over = Math.max(0, bytes - FREE_BYTES);
+        return json({
+            month, bytes, freeBytes: FREE_BYTES,
+            usd: Math.round((over / 1e9) * USD_PER_GB * 100) / 100,
+        });
+    }
+
     async fetch(request) {
         const url = new URL(request.url);
+        if (url.pathname === "/api/usage") return this.usage(request);
         const room = roomFromPath(url.pathname);
         const name = (url.searchParams.get("name") || "").trim().slice(0, MAX_NAME) || "someone";
         const pair = new WebSocketPair();

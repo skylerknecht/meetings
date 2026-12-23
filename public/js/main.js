@@ -163,6 +163,11 @@ async function onWelcome(m) {
 
     $("join").hidden = true;
     $("app").hidden = false;
+    reportUsage();
+    setInterval(reportUsage, REPORT_EVERY);
+    // Sampled more often than it is reported, so the beacon sent when the
+    // tab closes is at most a few seconds short.
+    setInterval(async () => { callBytes = await received(); }, 5000);
     ensureTile("me:cam", me.uid, "cam");
     for (const p of people.values()) {
         ensureTile(`${p.uid}:cam`, p.uid, "cam");
@@ -677,6 +682,76 @@ function scheduleLayers() {
     }, 400);
 }
 
+// --------------------------------------------------------------------- usage
+//
+// Cloudflare bills on what it SENDS to browsers, past a monthly allowance. So
+// each browser measures what it received and tells the Worker, which keeps one
+// running total for the month. Shown in Settings; a warning at 80%.
+//
+// Measured off the transport, not the tracks, so it includes everything on
+// the wire and matches what is billed as closely as a client can.
+
+const REPORT_EVERY = 30_000;
+let reported = 0;                 // bytes already told to the Worker
+let callBytes = 0;                // received in this call
+let usage = null;                 // the Worker's last answer
+let warned = false;
+
+async function received() {
+    if (!sfu || !sfu.pc) return callBytes;
+    let n = 0;
+    try {
+        for (const r of (await sfu.pc.getStats()).values()) {
+            if (r.type === "transport") n += r.bytesReceived || 0;
+        }
+    } catch (e) { return callBytes; }
+    return Math.max(callBytes, n);
+}
+
+const gb = (bytes) => {
+    const v = bytes / 1e9;
+    return v < 10 ? v.toFixed(2) : v.toFixed(1);
+};
+
+function paintUsage() {
+    if (!usage) return;
+    const share = usage.bytes / usage.freeBytes;
+    $("usage-text").textContent = `${gb(usage.bytes)} of ${Math.round(usage.freeBytes / 1e9).toLocaleString()} GB free`;
+    $("usage-bar").style.width = `${Math.min(100, share * 100).toFixed(1)}%`;
+    $("usage-bar").parentElement.className = `bar${share >= 1 ? " over" : share >= 0.8 ? " warn" : ""}`;
+    $("usage-note").textContent = (usage.usd > 0
+        ? `Past the free allowance: about $${usage.usd.toFixed(2)} so far this month. `
+        : "Nothing owed so far. ")
+        + `This call: ${gb(callBytes)} GB to you. An estimate counted by the app for ${usage.month}; Cloudflare’s billing page is the real figure.`;
+    if (share >= 0.8 && !warned) {
+        warned = true;
+        toast(share >= 1 ? "The free Cloudflare allowance for this month is used up. Calls now cost $0.05 per GB."
+            : "Over 80% of this month’s free Cloudflare allowance is used.", 9000);
+    }
+}
+
+async function reportUsage() {
+    callBytes = await received();
+    const delta = callBytes - reported;
+    try {
+        const res = delta > 0
+            ? await fetch("/api/usage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ bytes: delta }) })
+            : await fetch("/api/usage");
+        if (res.ok) { usage = await res.json(); if (delta > 0) reported = callBytes; }
+    } catch (e) { /* offline; the next report carries it */ }
+    paintUsage();
+}
+
+// The last stretch of a call, sent as the tab goes away. A beacon, because a
+// normal request is cancelled when the page unloads.
+addEventListener("pagehide", () => {
+    const delta = callBytes - reported;
+    if (delta > 0) {
+        reported = callBytes;
+        navigator.sendBeacon("/api/usage", new Blob([JSON.stringify({ bytes: delta })], { type: "application/json" }));
+    }
+});
+
 // ---------------------------------------------------------------- connection
 
 function onConnection(state) {
@@ -726,8 +801,9 @@ $("cam").addEventListener("click", () => setCamera(!mine.cam));
 $("screen").addEventListener("click", () => setScreen(!mine.screen));
 $("who").addEventListener("click", openKeys);
 $("keys-done").addEventListener("click", () => { $("keys").hidden = true; });
-$("settings").addEventListener("click", () => { $("prefs").hidden = false; });
-$("pill").addEventListener("click", () => { $("prefs").hidden = false; });
+const openPrefs = () => { $("prefs").hidden = false; reportUsage(); };
+$("settings").addEventListener("click", openPrefs);
+$("pill").addEventListener("click", openPrefs);
 $("prefs-done").addEventListener("click", () => { $("prefs").hidden = true; });
 $("leave").addEventListener("click", leave);
 for (const id of ["keys", "prefs"]) {
