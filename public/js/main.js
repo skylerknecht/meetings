@@ -87,6 +87,7 @@ function toast(text, ms = 3500) {
 const RESUME = "meetings.resume";
 
 function showJoinError(why) {
+    clearStay();
     $("join-error").textContent = why;
     $("join-error").hidden = false;
     $("join-go").disabled = false;
@@ -185,8 +186,11 @@ async function onWelcome(m) {
     setTimeout(() => {
         if ([...people.keys()].some((uid) => knownPeer(uid) && !isTrusted(uid))) openKeys();
     }, 1200);
-    if (resume && resume.cam) setCamera(true);
-    if (resume && resume.mic) setMic(true);
+    saveStay();
+    if (resume && resume.room === roomName) {
+        if (resume.cam) setCamera(true);
+        if (resume.mic) setMic(true);
+    }
     try {
         if (sessionStorage.getItem(`${RESUME}.shared`)) {
             sessionStorage.removeItem(`${RESUME}.shared`);
@@ -493,6 +497,7 @@ async function setMic(on) {
     }
     myMeta.muted = !on;
     room.meta({ muted: myMeta.muted });
+    saveStay();
     paint();
 }
 
@@ -518,6 +523,7 @@ async function setCamera(on) {
         }
         room.meta({ v: myMeta.v });
     } catch (err) { fatal(err); }
+    saveStay();
     paint();
 }
 
@@ -799,16 +805,28 @@ function onConnection(state) {
     if (state === "failed") reconnect("The media connection failed.");
 }
 
-// Back into the same room after a reload, with the camera as it was. The
-// microphone is carried across only when asked: an update keeps you as you
-// were, but a reload because something BROKE brings you back muted, which is
-// the safe way to be wrong about it.
-function reloadIntoRoom(keepMic) {
+// WHERE YOU ARE, written down so a reload puts you back there.
+//
+// Kept in sessionStorage: it belongs to this tab, it survives a reload, and
+// it is gone when the tab is closed -- which is exactly the lifetime of "I am
+// in this meeting". Any reload at all lands you back in the room as you were,
+// muted or not, camera on or not: your own refresh, an update, or a rejoin
+// after the connection dropped. Only Leave clears it.
+function saveStay() {
+    if (!me) return;
     try {
         sessionStorage.setItem(RESUME, JSON.stringify({
-            room: roomName, name: me.name, cam: !!mine.cam, mic: !!keepMic && !myMeta.muted,
+            room: roomName, name: me.name, cam: !!mine.cam, mic: !myMeta.muted,
         }));
-    } catch (e) { /* lands on the join form instead */ }
+    } catch (e) { /* private mode: a reload lands on the join form */ }
+}
+
+function clearStay() {
+    try { sessionStorage.removeItem(RESUME); } catch (e) { /* fine */ }
+}
+
+function reloadIntoRoom() {
+    saveStay();
     location.reload();
 }
 
@@ -826,7 +844,7 @@ function reconnect(why) {
     if (tries.length >= 4) { toast("Could not stay connected. Reload to try again.", 60000); return; }
     tries.push(now);
     try { sessionStorage.setItem(`${RESUME}.tries`, JSON.stringify(tries)); } catch (e) { /* fine */ }
-    setTimeout(() => reloadIntoRoom(false), 1200);
+    setTimeout(reloadIntoRoom, 1200);
 }
 
 // ------------------------------------------------------------------- updates
@@ -851,7 +869,7 @@ function takeUpdate() {
     reconnecting = true;
     try { if (mine.screen) sessionStorage.setItem(`${RESUME}.shared`, "1"); } catch (e) { /* fine */ }
     toast("Updating to the new version\u2026", 5000);
-    setTimeout(() => reloadIntoRoom(true), 600);
+    setTimeout(reloadIntoRoom, 600);
 }
 
 async function checkVersion() {
@@ -871,6 +889,7 @@ setInterval(checkVersion, VERSION_EVERY);
 document.addEventListener("visibilitychange", checkVersion);
 
 function leave() {
+    clearStay();
     if (room) room.leave();
     if (sfu) sfu.stop();
     for (const t of [mine.micTrack, mine.camTrack, mine.screenTrack]) if (t) t.stop();
@@ -904,18 +923,21 @@ $("pref-cam").addEventListener("change", (e) => setPref("cam", e.target.value));
 $("pref-screen").addEventListener("change", (e) => setPref("screen", e.target.value));
 addEventListener("resize", () => paint());
 
-// Removed BEFORE it is used, so a stamp that cannot be joined cannot reload
-// into itself forever.
+// A tab that was in a meeting goes straight back into it. Only if the address
+// still names that meeting: somebody who typed a different room into this tab
+// meant to go there, not back.
 let resume = null;
-try {
-    const raw = sessionStorage.getItem(RESUME);
-    sessionStorage.removeItem(RESUME);
-    resume = raw ? JSON.parse(raw) : null;
-} catch (e) { /* private mode */ }
+try { resume = JSON.parse(sessionStorage.getItem(RESUME) || "null"); } catch (e) { /* private mode */ }
 
 let fromPath = "";
 try { fromPath = decodeURIComponent(location.pathname.slice(1)); } catch (e) { /* not a room */ }
-$("join-room").value = cleanRoom((resume && resume.room) || fromPath);
+fromPath = cleanRoom(fromPath);
+if (resume && !(resume.room && resume.name && (!fromPath || fromPath === resume.room))) {
+    resume = null;
+    clearStay();
+}
+
+$("join-room").value = (resume && resume.room) || fromPath;
 $("join-name").value = (resume && resume.name) || pref("name", "");
-if (resume && resume.room && resume.name) join();
+if (resume) join();
 else ($("join-room").value ? $("join-name") : $("join-room")).focus();

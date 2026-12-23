@@ -41,9 +41,13 @@ printf 'CALLS_APP_ID=...\nCALLS_APP_SECRET=...\n' > .dev.vars
 npm run dev
 ```
 
+## Staying in a meeting
+
+A tab that is in a meeting remembers it (sessionStorage). Any reload, whether a manual refresh, an update or a rejoin after a dropped connection, goes straight back into the room with the microphone and camera as they were. Leave clears it; closing the tab clears it.
+
 ## Updates
 
-Open tabs ask the Worker which deployment it is once a minute and when they return to the foreground. When it changes they reload into the same room at once, keeping the microphone and camera as they were. A screen share cannot be restarted without the person choosing what to share, so it ends and the app says so.
+Open tabs ask the Worker which deployment it is once a minute and when they return to the foreground. When it changes they reload at once. A screen share cannot be restarted without the person choosing what to share, so it ends and the app says so.
 
 ## Usage meter
 
