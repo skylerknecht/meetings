@@ -57,15 +57,32 @@ async function call(method, path, body) {
     return data;
 }
 
-// VP8 and its retransmission format only. See framecrypt.js for why the codec
-// is pinned: the bytes we leave unencrypted are VP8's.
-function pinVp8(transceiver) {
+// One codec and its retransmission format, nothing else. The codec is pinned
+// because the bytes we leave unencrypted are specific to it (framecrypt.js):
+// VP8 for everything, except a screen share that main.js has decided can be
+// AV1.
+const MIME = { vp8: "video/VP8", av1: "video/AV1" };
+function pin(transceiver, codec) {
     try {
         const caps = RTCRtpSender.getCapabilities("video");
+        const mime = MIME[codec] || MIME.vp8;
         const want = (caps ? caps.codecs : []).filter(
-            (c) => c.mimeType === "video/VP8" || c.mimeType === "video/rtx");
-        if (want.some((c) => c.mimeType === "video/VP8")) transceiver.setCodecPreferences(want);
-    } catch (e) { /* a browser without the API negotiates what it likes */ }
+            (c) => c.mimeType === mime || c.mimeType === "video/rtx");
+        if (want.some((c) => c.mimeType === mime)) transceiver.setCodecPreferences(want);
+        else if (codec === "av1") throw new Error("This browser cannot send AV1.");
+    } catch (e) {
+        if (codec === "av1") throw e;
+        /* a browser without the API negotiates what it likes */
+    }
+}
+
+// Whether this browser can send / receive AV1 at all.
+export function av1Support() {
+    const has = (side) => {
+        try { return side.getCapabilities("video").codecs.some((c) => c.mimeType === MIME.av1); }
+        catch (e) { return false; }
+    };
+    return { send: has(RTCRtpSender), recv: has(RTCRtpReceiver) };
 }
 
 // How we ask for a camera's simulcast layer.
@@ -161,7 +178,7 @@ export class Sfu extends EventTarget {
             const want = this.expected.get(e.transceiver.mid);
             if (!want) return;
             this.expected.delete(e.transceiver.mid);
-            this.transform(e.receiver, { side: "recv", kind: want.kind, uid: want.uid });
+            this.transform(e.receiver, { side: "recv", kind: want.kind, uid: want.uid, codec: want.codec || "" });
             this.dispatchEvent(new CustomEvent("track", {
                 detail: { ...want, mid: e.transceiver.mid, track: e.track },
             }));
@@ -217,12 +234,16 @@ export class Sfu extends EventTarget {
     async stats() {
         const out = { up: [], down: [], sources: [], rtt: null, available: null };
         if (this.pub) {
-            for (const r of (await this.pub.pc.getStats()).values()) {
+            const report = await this.pub.pc.getStats();
+            const codecs = new Map();
+            for (const r of report.values()) if (r.type === "codec") codecs.set(r.id, (r.mimeType || "").replace("video/", ""));
+            for (const r of report.values()) {
                 if (r.type === "outbound-rtp") {
                     out.up.push({
                         kind: r.kind, mid: r.mid, rid: r.rid || "", w: r.frameWidth, h: r.frameHeight,
                         fps: r.framesPerSecond, bytes: r.bytesSent, limit: r.qualityLimitationReason,
                         active: r.active !== false, encoder: r.encoderImplementation || "",
+                        codec: codecs.get(r.codecId) || "",
                     });
                 } else if (r.type === "media-source" && r.kind === "audio") {
                     out.sources.push({ trackId: r.trackIdentifier, level: r.audioLevel || 0 });
@@ -239,7 +260,7 @@ export class Sfu extends EventTarget {
                     kind: r.kind, mid: r.mid, trackId: r.trackIdentifier, level: r.audioLevel || 0,
                     w: r.frameWidth, h: r.frameHeight, fps: r.framesPerSecond,
                     bytes: r.bytesReceived, lost: r.packetsLost || 0, got: r.packetsReceived || 0,
-                    freezes: r.freezeCount || 0, concealed: r.concealedSamples || 0,
+                    freezes: r.freezeCount || 0, decoded: r.framesDecoded || 0, concealed: r.concealedSamples || 0,
                     samples: r.totalSamplesReceived || 0, decoder: r.decoderImplementation || "",
                 });
             }
@@ -262,22 +283,37 @@ export class Sfu extends EventTarget {
     // `degrade` says what gives first when the machine or the network cannot
     // keep up: "maintain-framerate" lets the picture soften, "maintain-
     // resolution" lets it stutter.
-    push(kind, track, encodings, degrade) {
+    push(kind, track, encodings, degrade, codec) {
         const { pc, sessionId } = this.pub;
         return this.pub.lock(async () => {
             const tr = pc.addTransceiver(track || kind, {
                 direction: "sendonly",
                 sendEncodings: encodings || [{}],
             });
-            if (kind === "video") pinVp8(tr);
-            this.transform(tr.sender, { side: "send", kind });
+            if (kind === "video") pin(tr, codec || "vp8");
+            this.transform(tr.sender, { side: "send", kind, codec: codec || "" });
             const trackName = crypto.randomUUID();
-            await pc.setLocalDescription(await pc.createOffer());
-            const res = await call("POST", `sessions/${sessionId}/tracks/new`, {
-                sessionDescription: { type: "offer", sdp: pc.localDescription.sdp },
-                tracks: [{ location: "local", mid: tr.mid, trackName }],
-            });
-            await pc.setRemoteDescription(res.sessionDescription);
+            const negotiate = async () => {
+                await pc.setLocalDescription(await pc.createOffer());
+                const res = await call("POST", `sessions/${sessionId}/tracks/new`, {
+                    sessionDescription: { type: "offer", sdp: pc.localDescription.sdp },
+                    tracks: [{ location: "local", mid: tr.mid, trackName }],
+                });
+                await pc.setRemoteDescription(res.sessionDescription);
+            };
+            try { await negotiate(); } catch (err) {
+                // AV1 is the one codec we offer that an SFU might turn down.
+                // The slot is kept and offered again as VP8: a slot that has
+                // been offered once cannot be cleanly taken back out, and a
+                // dead one would ride along in every offer after this.
+                if (codec !== "av1") throw err;
+                console.warn("AV1 was refused; sending VP8 instead.", err);
+                if (pc.signalingState !== "stable") await pc.setLocalDescription({ type: "rollback" });
+                codec = "vp8";
+                pin(tr, codec);
+                if (SCRIPTED) this.transform(tr.sender, { side: "send", kind, codec: "" });
+                await negotiate();
+            }
             if (degrade) {
                 try {
                     const params = tr.sender.getParameters();
@@ -285,7 +321,7 @@ export class Sfu extends EventTarget {
                     await tr.sender.setParameters(params);
                 } catch (e) { /* a browser without it keeps its default */ }
             }
-            return { trackName, mid: tr.mid, sender: tr.sender, transceiver: tr };
+            return { trackName, mid: tr.mid, sender: tr.sender, transceiver: tr, codec: codec || "" };
         });
     }
 
@@ -310,7 +346,7 @@ export class Sfu extends EventTarget {
                     (t) => t.trackName === it.trackName && t.sessionId === it.sessionId);
                 if (!got || got.errorCode || !got.mid) { failed.push(it); continue; }
                 it.mid = got.mid;
-                this.expected.set(got.mid, { uid: it.uid, kind: it.kind, key: it.key });
+                this.expected.set(got.mid, { uid: it.uid, kind: it.kind, key: it.key, codec: it.codec || "" });
             }
             if (res.requiresImmediateRenegotiation) {
                 await pc.setRemoteDescription(res.sessionDescription);

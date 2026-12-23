@@ -41,7 +41,22 @@ setInterval(() => {
     postMessage({ t: "tally", people: out });
 }, 1000);
 
-function sender(kind) {
+// Which codec a video frame is in decides which bytes of it stay readable
+// (framecrypt.js), so getting this wrong must fail SHUT, and it does: a VP8
+// frame taken for AV1 does not parse and is dropped; an AV1 frame taken for
+// VP8 is sealed almost whole and never arrives. Neither leaks a picture.
+//
+// The frame's own metadata is the authority where the browser provides it.
+// The hint is what the page negotiated, for browsers that do not.
+function codecOf(frame, hint) {
+    try {
+        const mime = frame.getMetadata().mimeType;
+        if (mime) return /av1/i.test(mime) ? "av1" : "vp8";
+    } catch (e) { /* no metadata on this browser */ }
+    return hint === "av1" ? "av1" : "vp8";
+}
+
+function sender(kind, hint) {
     return new TransformStream({
         async transform(frame, controller) {
             // An empty frame is what the audio encoder emits for silence when
@@ -53,7 +68,8 @@ function sender(kind) {
             const ctx = mine;
             if (!ctx) return;
             const n = ctr++;
-            const out = await protect(ctx, n, new Uint8Array(frame.data), kind);
+            const out = await protect(ctx, n, new Uint8Array(frame.data), kind,
+                kind === "video" ? codecOf(frame, hint) : "");
             if (!out) return;
             frame.data = out.buffer;
             controller.enqueue(frame);
@@ -61,7 +77,7 @@ function sender(kind) {
     });
 }
 
-function receiver(kind, uid) {
+function receiver(kind, uid, hint) {
     return new TransformStream({
         async transform(frame, controller) {
             // Silence, sent empty. Passed on, and NOT counted: a quiet person
@@ -69,7 +85,8 @@ function receiver(kind, uid) {
             if (frame.data.byteLength === 0) { controller.enqueue(frame); return; }
             const keys = peers.get(uid);
             const out = keys
-                ? await unprotect((kid) => keys.get(kid) || null, new Uint8Array(frame.data), kind)
+                ? await unprotect((kid) => keys.get(kid) || null, new Uint8Array(frame.data), kind,
+                    kind === "video" ? codecOf(frame, hint) : "")
                 : null;
             count(uid, !!out);
             // Not opened means not delivered. Handing the decoder ciphertext
@@ -83,7 +100,7 @@ function receiver(kind, uid) {
 }
 
 function wire(readable, writable, o) {
-    const through = o.side === "send" ? sender(o.kind) : receiver(o.kind, o.uid);
+    const through = o.side === "send" ? sender(o.kind, o.codec) : receiver(o.kind, o.uid, o.codec);
     readable.pipeThrough(through).pipeTo(writable).catch(() => { /* track ended */ });
 }
 

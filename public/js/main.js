@@ -13,7 +13,7 @@
 // frames are arriving and being thrown away.
 
 import { Room, cleanRoom } from "./room.js";
-import { Sfu, e2eeSupported } from "./sfu.js";
+import { Sfu, e2eeSupported, av1Support } from "./sfu.js";
 import { denoise } from "./denoise.js";
 import { capture, fill, chosen, choose, canPickSpeaker, sendTo } from "./devices.js";
 import { chime, primeSounds } from "./sounds.js";
@@ -115,7 +115,9 @@ const mine = {
 };
 // What we publish, as the room sees it: session, mic, camera, screen, and the
 // sound that goes with the screen.
-const myMeta = { sid: "", a: "", v: "", s: "", sa: "", muted: true };
+// av1: this build can open an AV1 screen share. sc: the codec of ours.
+const AV1 = av1Support();
+const myMeta = { sid: "", a: "", v: "", s: "", sa: "", sc: "", av1: AV1.recv ? 1 : 0, muted: true };
 
 let toastTimer = 0;
 function toast(text, ms = 3500) {
@@ -289,6 +291,7 @@ function onMeta({ uid, meta }) {
     if (meta.s) ensureTile(`${uid}:screen`, uid, "screen"); else { dropTile(`${uid}:screen`); if (spot === `${uid}:screen`) spot = ""; }
     // A new share takes an empty stage. It never takes one somebody chose.
     if (sharing && !spot && holdsKey(uid)) spot = `${uid}:screen`;
+    checkScreenCodec();
     paint();
     reconcile();
 }
@@ -333,6 +336,11 @@ async function onSay(from, m) {
         wants.screen.set(from, ok(m.swant));
         applyLayers("cam");
         applyLayers("screen");
+        return;
+    } else if (m.nope === "av1") {
+        // They have had our AV1 share for a while and cannot get a picture
+        // out of it. Whatever the reason, VP8 is the answer.
+        screenToVp8("Switched your screen share to the compatible format.", true);
         return;
     } else if (m.dropped) {
         // They revoked us. Stop fetching what we can no longer open; our own
@@ -491,10 +499,10 @@ function desired() {
     const out = new Map();
     for (const p of people.values()) {
         if (!holdsKey(p.uid) || !p.meta || !p.meta.sid) continue;
-        const add = (role, kind, trackName) => {
+        const add = (role, kind, trackName, codec) => {
             if (!trackName) return;
             const key = `${p.uid}:${role}`;
-            out.set(key, { key, uid: p.uid, role, kind, sessionId: p.meta.sid, trackName });
+            out.set(key, { key, uid: p.uid, role, kind, sessionId: p.meta.sid, trackName, codec: codec || "" });
         };
         add("mic", "audio", p.meta.a);
         add("saudio", "audio", p.meta.sa);
@@ -502,7 +510,10 @@ function desired() {
         // in the background keeps its sound and lets its video go.
         if (away) continue;
         add("cam", "video", p.meta.v);
-        add("screen", "video", p.meta.s);
+        // An AV1 share from somebody is only fetched if we can open it. They
+        // should not be sending one (we told them we cannot), but the room
+        // server does not check, and noise is worse than no picture.
+        if (p.meta.sc !== "av1" || AV1.recv) add("screen", "video", p.meta.s, p.meta.sc);
     }
     return out;
 }
@@ -585,6 +596,7 @@ function onTrack({ key, track }) {
     const it = pulls.get(key);
     if (!it) return;
     it.track = track;
+    it.since = performance.now();
     if (it.kind === "audio") {
         const a = it.audio = new Audio();
         a.autoplay = true;
@@ -718,8 +730,80 @@ async function swapCamera() {
     paint();
 }
 
+// ---------------------------------------------------------------------------
+// Which codec a screen share goes out in.
+//
+// AV1 has coding tools made for screens -- flat colour, repeated glyphs, text
+// that moves without changing -- and puts a much cleaner page of code into a
+// thin uplink than VP8 can. It is also far heavier to encode, and not every
+// browser can decode it. So it is used only when all of this holds:
+//
+//   - the share is in Sharp mode: 15 frames a second of text is what AV1 is
+//     good at and cheap enough to encode. A game at 60 is neither.
+//   - this browser can send it, and everybody in the room has said they can
+//     open it (meta.av1, which only a build that knows the AV1 frame layout
+//     sets -- an older build is treated as unable, correctly).
+//   - nothing has gone wrong with it in this tab yet.
+//
+// And it is given up, for VP8, the moment any of these happens:
+//
+//   - the SFU refuses the AV1 track                         (Sfu.push)
+//   - somebody joins who cannot open it                     (checkScreenCodec)
+//   - a viewer reports eight seconds of share and no picture (onSay, "nope")
+//   - our encoder cannot keep up for ten seconds straight    (tick)
+//
+// The last two also turn AV1 off for the rest of this tab's life. It never
+// switches back UP mid-share: a share that changes codec every time somebody
+// walks in is worse than one that stays on the plain one.
+const AV1_OFF = "meetings.av1off";
+let av1Off = false;
+try { av1Off = sessionStorage.getItem(AV1_OFF) === "1"; } catch (e) { /* fine */ }
+let cpuSince = 0;
+
+function screenCodec() {
+    if (mine.screenHint !== "detail" || !AV1.send || av1Off || pref("av1", "on") !== "on") return "vp8";
+    for (const p of people.values()) if (p.meta && p.meta.sid && !p.meta.av1) return "vp8";
+    return "av1";
+}
+
+async function publishScreen(codec) {
+    const mode = SCREEN[mine.screenHint];
+    const degrade = mine.screenHint === "detail" ? "maintain-resolution" : "maintain-framerate";
+    // If the SFU turns AV1 down, push answers with VP8 instead and says so.
+    mine.screen = await sfu.push("video", mine.screenTrack, mode.layers, degrade, codec);
+    codec = mine.screen.codec === "av1" ? "av1" : "vp8";
+    mine.screenCodec = codec;
+    myMeta.s = mine.screen.trackName;
+    myMeta.sc = codec === "av1" ? "av1" : "";
+    applyLayers("screen", true);
+}
+
+// Move a running share to VP8. Viewers see the track name change and fetch
+// the new one; the picture blinks once.
+let recoding = false;
+async function screenToVp8(why, forGood) {
+    if (forGood && !av1Off) {
+        av1Off = true;
+        try { sessionStorage.setItem(AV1_OFF, "1"); } catch (e) { /* fine */ }
+    }
+    if (recoding || !mine.screen || mine.screenCodec !== "av1") return;
+    recoding = true;
+    try {
+        const old = mine.screen;
+        await publishScreen("vp8");
+        room.meta({ s: myMeta.s, sc: myMeta.sc });
+        await sfu.unpush([old.mid]);
+        if (why) toast(why, 6000);
+    } catch (err) { fatal(err); } finally { recoding = false; }
+    cpuSince = 0;
+}
+
+function checkScreenCodec() {
+    if (mine.screen && mine.screenCodec === "av1" && screenCodec() !== "av1") screenToVp8("");
+}
+
 async function setScreen(on) {
-    if (on === !!mine.screen) return;
+    if (on === !!mine.screen || recoding) return;
     try {
         if (on) {
             if (!navigator.mediaDevices.getDisplayMedia) { toast("This browser cannot share a screen."); return; }
@@ -761,10 +845,8 @@ async function setScreen(on) {
             try { mine.screenTrack.contentHint = hint; } catch (e) { /* unsupported */ }
             // The browser's own "Stop sharing" bar is where most people stop.
             mine.screenTrack.addEventListener("ended", () => setScreen(false));
-            mine.screen = await sfu.push("video", mine.screenTrack, mode.layers,
-                hint === "detail" ? "maintain-resolution" : "maintain-framerate");
-            myMeta.s = mine.screen.trackName;
-            applyLayers("screen", true);
+            mine.screenHint = hint;
+            await publishScreen(screenCodec());
             if (mine.screenAudioTrack) {
                 mine.screenAudio = await sfu.push("audio", mine.screenAudioTrack, [{ maxBitrate: 128_000 }]);
                 myMeta.sa = mine.screenAudio.trackName;
@@ -777,12 +859,13 @@ async function setScreen(on) {
             mine.screen = mine.screenAudio = null;
             for (const t of [mine.screenTrack, mine.screenAudioTrack]) if (t) t.stop();
             mine.screenTrack = mine.screenAudioTrack = null;
-            myMeta.s = myMeta.sa = "";
+            myMeta.s = myMeta.sa = myMeta.sc = "";
+            cpuSince = 0;
             dropTile("me:screen");
             if (spot === "me:screen") spot = "";
             await sfu.unpush(mids);
         }
-        room.meta({ s: myMeta.s, sa: myMeta.sa });
+        room.meta({ s: myMeta.s, sa: myMeta.sa, sc: myMeta.sc });
     } catch (err) { fatal(err); }
     paint();
 }
@@ -1087,6 +1170,26 @@ async function tick() {
     const at = performance.now();
     const byMid = new Map(now.down.map((d) => [d.mid, d]));
 
+    // An AV1 share we have been handed for eight seconds without one frame
+    // of it decoding: tell them, once. See screenCodec.
+    for (const it of pulls.values()) {
+        if (it.role !== "screen" || it.codec !== "av1" || it.noped || !it.track) continue;
+        // No stats entry at all means not one packet has arrived, which is
+        // the same complaint.
+        const d = byMid.get(it.mid);
+        if (d && d.decoded > 0) { it.noped = true; continue; }
+        if (at - it.since < 8000) continue;
+        it.noped = true;
+        room.say(it.uid, { nope: "av1" });
+    }
+    // Our own AV1 encoder, starved of processor for ten seconds straight.
+    if (mine.screen && mine.screenCodec === "av1") {
+        const starved = now.up.some((u) => u.mid === mine.screen.mid && u.active && u.limit === "cpu");
+        if (!starved) cpuSince = 0;
+        else if (!cpuSince) cpuSince = at;
+        else if (at - cpuSince > 10000) screenToVp8("Your computer was struggling, so the share moved to a lighter format.", true);
+    }
+
     // Who is talking. Screen sound is not somebody talking.
     for (const it of pulls.values()) {
         if (it.role !== "mic") continue;
@@ -1143,7 +1246,8 @@ function paintStats(now) {
     if (!ups.length) line("Nothing", "\u2014");
     for (const u of ups) {
         const r = rates.up.get(`${u.mid}:${u.rid}`) || 0;
-        const what = names[u.mid] + (u.rid ? ` \u00b7 layer ${u.rid}` : "");
+        const what = names[u.mid] + (u.kind === "video" && u.codec && u.codec !== "VP8" ? ` (${u.codec})` : "")
+            + (u.rid ? ` \u00b7 layer ${u.rid}` : "");
         if (u.kind === "audio") { line(what, myMeta.muted && names[u.mid] === "Microphone" ? "muted" : kbps(r)); continue; }
         const held = u.limit && u.limit !== "none" ? ` \u00b7 held back by ${u.limit}` : "";
         const on = u.w && u.active;
@@ -1445,6 +1549,8 @@ addEventListener("keydown", (e) => {
 });
 $("pref-cam").value = pref("cam", "high");
 $("pref-screen").value = pref("screen", "motion");
+$("pref-av1").value = pref("av1", "on");
+$("pref-av1").addEventListener("change", (e) => setPref("av1", e.target.value));
 $("pref-noise").value = pref("noise", "strong");
 // Takes effect at once: if the mic is live, it is restarted with the new mode.
 $("pref-noise").addEventListener("change", (e) => {
@@ -1483,6 +1589,8 @@ globalThis.meetingsDebug = () => {
         wants: { cam: Object.fromEntries(wants.cam), screen: Object.fromEntries(wants.screen) },
         told: Object.fromEntries(told),
         away,
-        pulls: [...pulls.values()].map((it) => [it.key, it.rid || "", !!it.track]),
+        screenCodec: mine.screen ? mine.screenCodec : "",
+        av1: { ...AV1, off: av1Off },
+        pulls: [...pulls.values()].map((it) => [it.key, it.rid || "", !!it.track, it.codec || ""]),
     };
 };
