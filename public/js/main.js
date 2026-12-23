@@ -38,24 +38,56 @@ const CAMERA = {
     // Lowest first: the browser funds simulcast layers from the bottom up.
     // Named a (best) to c (smallest) because the SFU steps a struggling
     // viewer down the alphabet -- see layerChoice in sfu.js.
+    //
+    // The two smaller layers run at a lower frame rate on purpose. They are
+    // what a thumbnail or a struggling connection gets, where motion is not
+    // what anybody is looking at, and frame rate is most of what a layer
+    // costs to encode and to carry.
     high: {
         capture: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
         layers: [
-            { rid: "c", scaleResolutionDownBy: 4, maxBitrate: 300_000, maxFramerate: 30 },
-            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 1_200_000, maxFramerate: 30 },
+            { rid: "c", scaleResolutionDownBy: 4, maxBitrate: 250_000, maxFramerate: 15 },
+            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 900_000, maxFramerate: 24 },
             { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 6_000_000, maxFramerate: 60 },
         ],
     },
     standard: {
         capture: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
         layers: [
-            { rid: "c", scaleResolutionDownBy: 4, maxBitrate: 150_000, maxFramerate: 30 },
-            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 600_000, maxFramerate: 30 },
-            { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 2_500_000, maxFramerate: 30 },
+            { rid: "c", scaleResolutionDownBy: 4, maxBitrate: 150_000, maxFramerate: 15 },
+            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 450_000, maxFramerate: 20 },
+            { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 2_000_000, maxFramerate: 30 },
         ],
     },
 };
-const SCREEN = { maxBitrate: 8_000_000, maxFramerate: 60 };
+// A screen share comes in two kinds, and they want opposite things.
+//
+//   motion   a video or a game. Frame rate is the point; spend the bits on it.
+//   detail   code, a document, slides. It barely moves, and what matters is
+//            that the text is clean. A low frame rate is not a compromise
+//            here: every bit not spent on frames nobody needs goes into
+//            sharpness, and the stream costs a fraction as much.
+//
+// Each has a full-size layer (a) and a half-size one (b). The half-size layer
+// is what a thumbnail gets, and what the SFU falls back to for a viewer whose
+// connection cannot carry the full one -- who used to get the full one
+// anyway, late.
+const SCREEN = {
+    motion: {
+        fps: 60,
+        layers: [
+            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 1_500_000, maxFramerate: 30 },
+            { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 8_000_000, maxFramerate: 60 },
+        ],
+    },
+    detail: {
+        fps: 15,
+        layers: [
+            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 500_000, maxFramerate: 10 },
+            { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 3_000_000, maxFramerate: 15 },
+        ],
+    },
+};
 
 const pref = (key, fallback) => {
     try { return localStorage.getItem(`meetings.${key}`) || fallback; } catch (e) { return fallback; }
@@ -235,6 +267,11 @@ function onLeft({ uid }) {
     dropTile(`${uid}:screen`);
     if (spot.startsWith(`${uid}:`)) spot = "";
     speakingUntil.delete(uid);
+    wants.cam.delete(uid);
+    wants.screen.delete(uid);
+    told.delete(uid);
+    applyLayers("cam");
+    applyLayers("screen");
     toast(`${p.name} left`);
     if (pref("sounds", "on") === "on") chime("leave");
     // Somebody who held our key has gone. They could still fetch our frames
@@ -288,6 +325,15 @@ async function onSay(from, m) {
         await takeMediaKey(from, m.seal);
     } else if (m.need === "key") {
         if (isTrusted(from)) await handKeysTo(from);
+    } else if (typeof m.want === "string") {
+        // How much of our camera and our screen this viewer is using. See
+        // applyLayers.
+        const ok = (v) => (["a", "b", "c"].includes(v) ? v : "");
+        wants.cam.set(from, ok(m.want));
+        wants.screen.set(from, ok(m.swant));
+        applyLayers("cam");
+        applyLayers("screen");
+        return;
     } else if (m.dropped) {
         // They revoked us. Stop fetching what we can no longer open; our own
         // acceptance of them stands, so if they accept again it just works.
@@ -451,9 +497,12 @@ function desired() {
             out.set(key, { key, uid: p.uid, role, kind, sessionId: p.meta.sid, trackName });
         };
         add("mic", "audio", p.meta.a);
+        add("saudio", "audio", p.meta.sa);
+        // Pictures only while there is somebody to look at them. A tab left
+        // in the background keeps its sound and lets its video go.
+        if (away) continue;
         add("cam", "video", p.meta.v);
         add("screen", "video", p.meta.s);
-        add("saudio", "audio", p.meta.sa);
     }
     return out;
 }
@@ -492,7 +541,7 @@ async function reconcile() {
         const opening = [];
         for (const [key, w] of want) {
             if (pulls.has(key)) continue;
-            if (w.role === "cam") w.rid = ridFor(`${w.uid}:cam`);
+            if (w.kind === "video") w.rid = ridFor(`${w.uid}:${w.role}`);
             pulls.set(key, w);
             opening.push(w);
         }
@@ -507,6 +556,7 @@ async function reconcile() {
             for (const it of opening) if (!failed.includes(it)) retries.delete(it.key);
         }
         pullFailures = 0;
+        tellWants();
     } catch (err) {
         // A negotiation went wrong. Whatever state the watch connection is in
         // now, nothing in `pulls` can be trusted to match it -- and leaving
@@ -638,6 +688,7 @@ async function setCamera(on) {
             // A face that stutters reads worse than a face that softens.
             mine.cam = await sfu.push("video", mine.camTrack, got.q.layers, "maintain-framerate");
             myMeta.v = mine.cam.trackName;
+            applyLayers("cam", true);    // start with only what is being watched
             refreshDevices();
         } else {
             const mid = mine.cam.mid;
@@ -672,10 +723,12 @@ async function setScreen(on) {
     try {
         if (on) {
             if (!navigator.mediaDevices.getDisplayMedia) { toast("This browser cannot share a screen."); return; }
+            const hint = pref("screen", "motion") === "detail" ? "detail" : "motion";
+            const mode = SCREEN[hint];
             let stream;
             try {
                 stream = await navigator.mediaDevices.getDisplayMedia({
-                    video: { frameRate: { ideal: SCREEN.maxFramerate, max: SCREEN.maxFramerate } },
+                    video: { frameRate: { ideal: mode.fps, max: mode.fps } },
                     // The sound of what is being shared, when the browser can
                     // capture it and the person ticks the box. Untouched: it
                     // is a video or a game, not a voice, and every one of
@@ -705,13 +758,13 @@ async function setScreen(on) {
             mine.screenAudioTrack = stream.getAudioTracks()[0] || null;
             // "motion" keeps the frame rate and lets sharpness give; "detail"
             // keeps every pixel and lets the frame rate give.
-            const hint = pref("screen", "motion");
             try { mine.screenTrack.contentHint = hint; } catch (e) { /* unsupported */ }
             // The browser's own "Stop sharing" bar is where most people stop.
             mine.screenTrack.addEventListener("ended", () => setScreen(false));
-            mine.screen = await sfu.push("video", mine.screenTrack, [{ ...SCREEN }],
+            mine.screen = await sfu.push("video", mine.screenTrack, mode.layers,
                 hint === "detail" ? "maintain-resolution" : "maintain-framerate");
             myMeta.s = mine.screen.trackName;
+            applyLayers("screen", true);
             if (mine.screenAudioTrack) {
                 mine.screenAudio = await sfu.push("audio", mine.screenAudioTrack, [{ maxBitrate: 128_000 }]);
                 myMeta.sa = mine.screenAudio.trackName;
@@ -875,14 +928,28 @@ function paint() {
     scheduleLayers();
 }
 
-// The most a camera tile has any use for, from how big it is on THIS screen.
-// A thumbnail has no use for 1080p and should not cost anybody the bandwidth
-// of one. It is a ceiling: the SFU sends less when the connection needs it.
+// The most a camera tile has any use for, from how tall it is on THIS screen.
+// It is a ceiling: the SFU sends less when the connection needs it.
+//
+// THE TOP LAYER HAS TO BE EARNED. It used to go to any tile over about 500
+// pixels tall, which on a large or high-density screen is every tile in a
+// small call -- so three people each pulled two full 1080p streams to fill
+// tiles a quarter of that size. The thresholds are now roughly what Jitsi
+// ships: full resolution only for a tile big enough to show it, which in
+// practice means the stage.
+//
+// Screen density counts, but only up to 1.5. A tile 400 CSS pixels tall on a
+// 2x display has 800 physical ones, and a face at half that resolution is not
+// visibly softer; a 1080p stream to prove otherwise costs four times as much.
 function ridFor(tileId) {
     const t = tiles.get(tileId);
-    if (!t || !t.root.isConnected) return "c";
-    const px = t.root.clientWidth * (window.devicePixelRatio || 1);
-    return px >= 900 ? "a" : px >= 380 ? "b" : "c";
+    const screen = tileId.endsWith(":screen");
+    if (!t || !t.root.isConnected) return screen ? "b" : "c";
+    const px = t.root.clientHeight * Math.min(window.devicePixelRatio || 1, 1.5);
+    // A shared screen is read, not glanced at, so it gets its full size
+    // sooner than a face does -- and it has no third layer to drop to.
+    if (screen) return px >= 450 ? "a" : "b";
+    return px >= 700 ? "a" : px >= 300 ? "b" : "c";
 }
 
 let layerTimer = 0;
@@ -890,12 +957,101 @@ function scheduleLayers() {
     clearTimeout(layerTimer);
     layerTimer = setTimeout(() => {
         for (const it of pulls.values()) {
-            if (it.role !== "cam" || !it.mid) continue;
-            const rid = ridFor(`${it.uid}:cam`);
+            if (it.kind !== "video" || !it.mid) continue;
+            const rid = ridFor(`${it.uid}:${it.role}`);
             if (rid !== it.rid) { it.rid = rid; sfu.prefer(it, rid); }
         }
+        tellWants();
     }, 400);
 }
+
+// ------------------------------------------------- sending only what is watched
+//
+// A camera is encoded three times over, and until now all three ran all the
+// time -- including full 1080p at 60 frames a second for a room in which
+// everybody had that person in a thumbnail. Encoding is most of what a call
+// costs a laptop, and most of it was for nobody.
+//
+// So viewers say what they are using. Each one tells each publisher the best
+// layer it has any use for ("a", "b", "c", or "" for none: not watching, or
+// the tab is in the background), and a publisher switches off every layer
+// above the best one anybody asked for. Layers BELOW it stay on: they are
+// cheap, and they are what the SFU falls back to for a viewer whose
+// connection dips.
+//
+// It is a hint about cost, not a permission. Anybody in the room may send
+// one, and the worst a false one can do is make us encode a layer we would
+// have encoded anyway before this existed.
+
+// What each viewer is using of OUR camera and OUR screen share.
+const wants = { cam: new Map(), screen: new Map() };
+const told = new Map();           // publisher uid -> what we last told them
+let away = false;                 // this tab has been in the background a while
+
+function tellWants() {
+    if (!room || !me) return;
+    for (const uid of people.keys()) {
+        const using = (role, floor) => {
+            const it = pulls.get(`${uid}:${role}`);
+            return it && it.mid && !away ? it.rid || floor : "";
+        };
+        const want = using("cam", "c"), swant = using("screen", "b");
+        const both = `${want}/${swant}`;
+        if (told.get(uid) === both) continue;
+        told.set(uid, both);
+        room.say(uid, { want, swant });
+    }
+}
+
+const layerTimers = { cam: 0, screen: 0 };
+function applyLayers(role, now) {
+    const pushed = mine[role];
+    if (!pushed) return;
+    let best = "";
+    for (const w of wants[role].values()) if (w && (!best || w < best)) best = w;
+    // Nobody watching still leaves the smallest layer running, so the first
+    // person to look gets a picture at once rather than after a negotiation.
+    const smallest = role === "cam" ? "c" : "b";
+    if (!best) best = smallest;
+    const set = async (floor) => {
+        if (mine[role] !== pushed) return;
+        try {
+            const params = pushed.sender.getParameters();
+            let changed = false;
+            for (const e of params.encodings) {
+                const on = !e.rid || e.rid >= floor;
+                if (e.active !== on) { e.active = on; changed = true; }
+            }
+            if (changed) await pushed.sender.setParameters(params);
+        } catch (e) { /* mid-negotiation; the next change applies it */ }
+    };
+    // Turning a layer ON is immediate: somebody is waiting for it. Turning
+    // one OFF waits a few seconds, so a viewer flicking between the grid and
+    // the stage does not make our encoder start and stop with every click.
+    clearTimeout(layerTimers[role]);
+    const live = pushed.sender.getParameters().encodings
+        .filter((e) => e.active !== false && e.rid).map((e) => e.rid).sort()[0] || smallest;
+    if (now || best <= live) set(best);
+    else layerTimers[role] = setTimeout(() => set(best), 3000);
+}
+
+// A tab nobody is looking at. Given a few seconds first, because people
+// glance at another window constantly and each trip would otherwise cost a
+// round of negotiation on the way out and another on the way back.
+let awayTimer = 0;
+document.addEventListener("visibilitychange", () => {
+    clearTimeout(awayTimer);
+    if (!document.hidden) {
+        if (away) { away = false; reconcile(); }
+        return;
+    }
+    awayTimer = setTimeout(() => {
+        if (!document.hidden || !me) return;
+        away = true;
+        reconcile();
+        tellWants();
+    }, 5000);
+});
 
 // ------------------------------------------------------ levels and statistics
 //
@@ -990,7 +1146,7 @@ function paintStats(now) {
         const what = names[u.mid] + (u.rid ? ` \u00b7 layer ${u.rid}` : "");
         if (u.kind === "audio") { line(what, myMeta.muted && names[u.mid] === "Microphone" ? "muted" : kbps(r)); continue; }
         const held = u.limit && u.limit !== "none" ? ` \u00b7 held back by ${u.limit}` : "";
-        line(what, u.w ? `${shape(u)} \u00b7 ${kbps(r)}${held}` : "not being sent", !!held);
+        line(what, u.w && u.active ? `${shape(u)} \u00b7 ${kbps(r)}${held}` : "off: nobody is using it", !!held);
     }
 
     const byMid = new Map(now.down.map((d) => [d.mid, d]));
@@ -1316,3 +1472,16 @@ $("join-room").value = (resume && resume.room) || fromPath;
 $("join-name").value = (resume && resume.name) || pref("name", "");
 if (resume) join();
 else ($("join-room").value ? $("join-name") : $("join-room")).focus();
+
+// For the console and the tests: what this tab is sending and watching.
+globalThis.meetingsDebug = () => {
+    const layers = (x) => (x ? x.sender.getParameters().encodings.map((e) => [e.rid, e.active !== false, e.maxFramerate]) : null);
+    return {
+        layers: layers(mine.cam),
+        screenLayers: layers(mine.screen),
+        wants: { cam: Object.fromEntries(wants.cam), screen: Object.fromEntries(wants.screen) },
+        told: Object.fromEntries(told),
+        away,
+        pulls: [...pulls.values()].map((it) => [it.key, it.rid || "", !!it.track]),
+    };
+};

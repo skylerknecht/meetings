@@ -48,11 +48,9 @@ npm run dev
 ## Media choices
 
 - **Noise removal**: Strong (RNNoise, with the browser's suppression off beneath it), Standard (the browser's, plus voice isolation where supported) or Off. Echo cancellation and automatic gain are always on. Audio is sent at up to 48 kbps.
-- **Camera**: three simulcast layers named `a` (full), `b` (half), `c` (quarter). Each viewer asks for the most its tile can use and lets the SFU step down the alphabet when bandwidth is short (`priorityOrdering: asciibetical`). Under load the camera keeps frame rate and gives up resolution.
-- **Screen share**: one layer, up to 60 fps and 8 Mbps. Smooth keeps frame rate; Sharp keeps resolution. The picker hides the call's own tab and offers tab switching.
-
-## In the call
-
+- **Camera**: three simulcast layers named `a` (full, up to 60 fps), `b` (half, 24 fps) and `c` (quarter, 15 fps). Each viewer asks for the most its tile can use: `a` only for a tile at least 700 pixels tall, which in practice is the stage. The SFU steps a viewer down the alphabet when bandwidth is short. Under load the camera keeps frame rate and gives up resolution.
+- **Only what is watched**: viewers tell each publisher the best layer they are using (`{want}` over the room socket), and a publisher switches off every layer above the best one asked for. A tab in the background for five seconds drops its video pulls and keeps its audio.
+- **Screen share**: two layers, `a` (full) and `b` (half). Smooth mode captures at 60 fps for video and games (8 Mbps / 1.5 Mbps). Sharp mode captures at 15 fps for text and code (3 Mbps / 0.5 Mbps) and keeps resolution under load. A viewer gets `a` only when the share's tile is at least 450 pixels tall; the sharer stops encoding `a` when nobody has it that large.
 - **Before joining**: an optional check shows your camera and a microphone level bar, lets you pick devices, and lets you choose to join with either already on.
 - **Speaking**: a green outline on whoever is talking, read from the connection's own audio levels.
 - **People**: per-person volume and "mute for me", remembered by that person's code. Copy invite link.
