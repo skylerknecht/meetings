@@ -68,6 +68,25 @@ function pinVp8(transceiver) {
     } catch (e) { /* a browser without the API negotiates what it likes */ }
 }
 
+// How we ask for a camera's simulcast layer.
+//
+// Layers are named a, b, c from best to smallest, and that naming is the
+// mechanism, not a label: with "asciibetical" ordering the SFU treats an
+// earlier letter as more desirable and moves a viewer DOWN the alphabet when
+// their connection cannot carry what they asked for, and back up when it can.
+//
+// So `preferredRid` is a ceiling -- the most this tile has any use for at its
+// size on this screen -- and the SFU picks the best layer at or below it that
+// the viewer's bandwidth allows. Without the ordering, a viewer on a bad
+// connection keeps being sent the layer they asked for and stalls. And
+// without `ridNotAvailable`, asking for a layer the publisher is not sending
+// (a small webcam produces two, not three) gets nothing at all.
+const layerChoice = (rid) => ({
+    preferredRid: rid,
+    priorityOrdering: "asciibetical",
+    ridNotAvailable: "asciibetical",
+});
+
 // One peer connection, its SFU session, and the queue that serialises every
 // negotiation on it.
 class Link {
@@ -203,7 +222,10 @@ export class Sfu extends EventTarget {
 
     // Publish. `track` may be null: the slot is negotiated now and filled
     // later with replaceTrack, which is how unmuting is instant.
-    push(kind, track, encodings) {
+    // `degrade` says what gives first when the machine or the network cannot
+    // keep up: "maintain-framerate" lets the picture soften, "maintain-
+    // resolution" lets it stutter.
+    push(kind, track, encodings, degrade) {
         const { pc, sessionId } = this.pub;
         return this.pub.lock(async () => {
             const tr = pc.addTransceiver(track || kind, {
@@ -219,6 +241,13 @@ export class Sfu extends EventTarget {
                 tracks: [{ location: "local", mid: tr.mid, trackName }],
             });
             await pc.setRemoteDescription(res.sessionDescription);
+            if (degrade) {
+                try {
+                    const params = tr.sender.getParameters();
+                    params.degradationPreference = degrade;
+                    await tr.sender.setParameters(params);
+                } catch (e) { /* a browser without it keeps its default */ }
+            }
             return { trackName, mid: tr.mid, sender: tr.sender, transceiver: tr };
         });
     }
@@ -235,7 +264,7 @@ export class Sfu extends EventTarget {
                     location: "remote",
                     sessionId: it.sessionId,
                     trackName: it.trackName,
-                    ...(it.rid ? { simulcast: { preferredRid: it.rid } } : {}),
+                    ...(it.rid ? { simulcast: layerChoice(it.rid) } : {}),
                 })),
             });
             const failed = [];
@@ -262,7 +291,7 @@ export class Sfu extends EventTarget {
         return call("PUT", `sessions/${this.sub.sessionId}/tracks/update`, {
             tracks: [{
                 location: "remote", sessionId: item.sessionId, trackName: item.trackName,
-                mid: item.mid, simulcast: { preferredRid: rid },
+                mid: item.mid, simulcast: layerChoice(rid),
             }],
         }).catch(() => { /* the next layout pass asks again */ });
     }

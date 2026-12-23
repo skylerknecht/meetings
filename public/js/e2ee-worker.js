@@ -44,6 +44,10 @@ setInterval(() => {
 function sender(kind) {
     return new TransformStream({
         async transform(frame, controller) {
+            // An empty frame is what the audio encoder emits for silence when
+            // it is allowed to stop transmitting. There is nothing in it to
+            // protect and nothing to seal, so it goes through as it is.
+            if (frame.data.byteLength === 0) { controller.enqueue(frame); return; }
             // No key, no frame. There is no path by which media leaves in the
             // clear: a frame that cannot be sealed is dropped.
             const ctx = mine;
@@ -60,6 +64,9 @@ function sender(kind) {
 function receiver(kind, uid) {
     return new TransformStream({
         async transform(frame, controller) {
+            // Silence, sent empty. Passed on, and NOT counted: a quiet person
+            // must not look like somebody whose key we have lost.
+            if (frame.data.byteLength === 0) { controller.enqueue(frame); return; }
             const keys = peers.get(uid);
             const out = keys
                 ? await unprotect((kid) => keys.get(kid) || null, new Uint8Array(frame.data), kind)

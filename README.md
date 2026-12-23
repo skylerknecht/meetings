@@ -21,6 +21,8 @@ No build step. The repository deploys as it is.
 | `public/js/sframe.js` | SFrame, RFC 9605. |
 | `public/js/framecrypt.js` | Seals one encoded frame, leaving the few bytes the SFU must read. |
 | `public/js/e2ee-worker.js` | Runs the sealing on every frame sent and received. |
+| `public/js/denoise.js`, `public/js/worklets/denoise.js` | RNNoise noise removal between the microphone and the connection. |
+| `public/vendor/rnnoise.wasm` | The RNNoise binary. See `public/vendor/README.md`. |
 | `test/` | `npm test`: frame encryption and the key exchange between two people. |
 
 ## Deploy
@@ -40,6 +42,12 @@ npm install
 printf 'CALLS_APP_ID=...\nCALLS_APP_SECRET=...\n' > .dev.vars
 npm run dev
 ```
+
+## Media choices
+
+- **Noise removal**: Strong (RNNoise, with the browser's suppression off beneath it), Standard (the browser's, plus voice isolation where supported) or Off. Echo cancellation and automatic gain are always on. Audio is sent at up to 48 kbps.
+- **Camera**: three simulcast layers named `a` (full), `b` (half), `c` (quarter). Each viewer asks for the most its tile can use and lets the SFU step down the alphabet when bandwidth is short (`priorityOrdering: asciibetical`). Under load the camera keeps frame rate and gives up resolution.
+- **Screen share**: one layer, up to 60 fps and 8 Mbps. Smooth keeps frame rate; Sharp keeps resolution. The picker hides the call's own tab and offers tab switching.
 
 ## Staying in a meeting
 

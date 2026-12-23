@@ -14,6 +14,7 @@
 
 import { Room, cleanRoom } from "./room.js";
 import { Sfu, e2eeSupported } from "./sfu.js";
+import { denoise } from "./denoise.js";
 import {
     sealState, setKeySink, startSeal, myKeyPayload, notePeer, peerFingerprint,
     isTrusted, knownPeer, sealMediaKeyFor, takeMediaKey, trust, distrust, rotate,
@@ -32,20 +33,22 @@ const el = (tag, cls, text) => {
 
 const CAMERA = {
     // Lowest first: the browser funds simulcast layers from the bottom up.
+    // Named a (best) to c (smallest) because the SFU steps a struggling
+    // viewer down the alphabet -- see layerChoice in sfu.js.
     high: {
         capture: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
         layers: [
-            { rid: "l", scaleResolutionDownBy: 4, maxBitrate: 300_000, maxFramerate: 30 },
-            { rid: "m", scaleResolutionDownBy: 2, maxBitrate: 1_200_000, maxFramerate: 30 },
-            { rid: "h", scaleResolutionDownBy: 1, maxBitrate: 6_000_000, maxFramerate: 60 },
+            { rid: "c", scaleResolutionDownBy: 4, maxBitrate: 300_000, maxFramerate: 30 },
+            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 1_200_000, maxFramerate: 30 },
+            { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 6_000_000, maxFramerate: 60 },
         ],
     },
     standard: {
         capture: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
         layers: [
-            { rid: "l", scaleResolutionDownBy: 4, maxBitrate: 150_000, maxFramerate: 30 },
-            { rid: "m", scaleResolutionDownBy: 2, maxBitrate: 600_000, maxFramerate: 30 },
-            { rid: "h", scaleResolutionDownBy: 1, maxBitrate: 2_500_000, maxFramerate: 30 },
+            { rid: "c", scaleResolutionDownBy: 4, maxBitrate: 150_000, maxFramerate: 30 },
+            { rid: "b", scaleResolutionDownBy: 2, maxBitrate: 600_000, maxFramerate: 30 },
+            { rid: "a", scaleResolutionDownBy: 1, maxBitrate: 2_500_000, maxFramerate: 30 },
         ],
     },
 };
@@ -71,7 +74,7 @@ const pulls = new Map();          // key -> { key, uid, kind, role, sessionId, t
 const tiles = new Map();          // id -> { id, uid, role, root, video, big, sub, label, muted }
 let spot = "";                    // tile id on the stage, or "" for the grid
 
-const mine = { mic: null, micTrack: null, cam: null, camTrack: null, screen: null, screenTrack: null };
+const mine = { mic: null, micTrack: null, micClean: null, cam: null, camTrack: null, screen: null, screenTrack: null };
 const myMeta = { sid: "", a: "", v: "", s: "", muted: true };
 
 let toastTimer = 0;
@@ -158,7 +161,7 @@ async function onWelcome(m) {
     // The microphone's slot is negotiated now, empty. It makes this a normal
     // offer-first connection even for somebody who never sends anything, and
     // it makes unmuting a replaceTrack rather than a renegotiation.
-    mine.mic = await sfu.push("audio", null, [{ networkPriority: "high" }]);
+    mine.mic = await sfu.push("audio", null, [{ maxBitrate: 48_000, networkPriority: "high" }]);
     myMeta.a = mine.mic.trackName;
     room.meta(myMeta);
 
@@ -480,20 +483,48 @@ function needGesture() {
 
 // ------------------------------------------------------------------- my media
 
+// Noise removal has three settings:
+//
+//   strong    RNNoise, ours (denoise.js). The browser's own suppression is
+//             turned OFF underneath it: two suppressors in a row each take a
+//             bite out of the voice, and the second one is working on
+//             artifacts left by the first.
+//   standard  the browser's suppression, plus its stronger "voice isolation"
+//             where it has one.
+//   off       neither. For music, or a mic that already cleans itself.
+//
+// Echo cancellation and automatic gain stay on in all three.
+function stopMicCapture() {
+    if (mine.micClean) mine.micClean.stop();
+    if (mine.micTrack) mine.micTrack.stop();
+    mine.micClean = mine.micTrack = null;
+}
+
 async function setMic(on) {
     if (!mine.mic) return;
     if (on) {
+        const mode = pref("noise", "strong");
+        stopMicCapture();
         try {
             const stream = await navigator.mediaDevices.getUserMedia({
-                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+                audio: {
+                    echoCancellation: true, autoGainControl: true,
+                    noiseSuppression: mode === "standard",
+                    voiceIsolation: mode === "standard",
+                },
             });
             mine.micTrack = stream.getAudioTracks()[0];
         } catch (err) { toast(deviceError("microphone", err)); return; }
-        await mine.mic.sender.replaceTrack(mine.micTrack);
+        let sending = mine.micTrack;
+        if (mode === "strong") {
+            mine.micClean = await denoise(mine.micTrack);
+            if (mine.micClean) sending = mine.micClean.track;
+            else toast("Strong noise removal is not available here; using the microphone as it is.", 6000);
+        }
+        await mine.mic.sender.replaceTrack(sending);
     } else {
         await mine.mic.sender.replaceTrack(null);
-        if (mine.micTrack) mine.micTrack.stop();
-        mine.micTrack = null;
+        stopMicCapture();
     }
     myMeta.muted = !on;
     room.meta({ muted: myMeta.muted });
@@ -511,7 +542,8 @@ async function setCamera(on) {
             catch (err) { toast(deviceError("camera", err)); return; }
             mine.camTrack = stream.getVideoTracks()[0];
             mine.camTrack.addEventListener("ended", () => setCamera(false));
-            mine.cam = await sfu.push("video", mine.camTrack, q.layers);
+            // A face that stutters reads worse than a face that softens.
+            mine.cam = await sfu.push("video", mine.camTrack, q.layers, "maintain-framerate");
             myMeta.v = mine.cam.trackName;
         } else {
             const mid = mine.cam.mid;
@@ -537,6 +569,12 @@ async function setScreen(on) {
                 stream = await navigator.mediaDevices.getDisplayMedia({
                     video: { frameRate: { ideal: SCREEN.maxFramerate, max: SCREEN.maxFramerate } },
                     audio: false,
+                    // Do not offer this call's own tab: sharing it is a hall
+                    // of mirrors. Do offer "share this tab instead", so moving
+                    // to another tab mid-share does not mean starting over.
+                    selfBrowserSurface: "exclude",
+                    surfaceSwitching: "include",
+                    systemAudio: "exclude",
                 });
             } catch (err) {
                 if (err && err.name !== "NotAllowedError") toast(deviceError("screen", err));
@@ -545,10 +583,12 @@ async function setScreen(on) {
             mine.screenTrack = stream.getVideoTracks()[0];
             // "motion" keeps the frame rate and lets sharpness give; "detail"
             // keeps every pixel and lets the frame rate give.
-            try { mine.screenTrack.contentHint = pref("screen", "motion"); } catch (e) { /* unsupported */ }
+            const hint = pref("screen", "motion");
+            try { mine.screenTrack.contentHint = hint; } catch (e) { /* unsupported */ }
             // The browser's own "Stop sharing" bar is where most people stop.
             mine.screenTrack.addEventListener("ended", () => setScreen(false));
-            mine.screen = await sfu.push("video", mine.screenTrack, [{ ...SCREEN }]);
+            mine.screen = await sfu.push("video", mine.screenTrack, [{ ...SCREEN }],
+                hint === "detail" ? "maintain-resolution" : "maintain-framerate");
             myMeta.s = mine.screen.trackName;
             ensureTile("me:screen", me.uid, "screen");
         } else {
@@ -703,14 +743,14 @@ function paint() {
     scheduleLayers();
 }
 
-// Which simulcast layer a camera tile deserves, from how big it is on THIS
-// screen. A thumbnail has no use for 1080p and should not cost anybody the
-// bandwidth of one.
+// The most a camera tile has any use for, from how big it is on THIS screen.
+// A thumbnail has no use for 1080p and should not cost anybody the bandwidth
+// of one. It is a ceiling: the SFU sends less when the connection needs it.
 function ridFor(tileId) {
     const t = tiles.get(tileId);
-    if (!t || !t.root.isConnected) return "l";
+    if (!t || !t.root.isConnected) return "c";
     const px = t.root.clientWidth * (window.devicePixelRatio || 1);
-    return px >= 900 ? "h" : px >= 380 ? "m" : "l";
+    return px >= 900 ? "a" : px >= 380 ? "b" : "c";
 }
 
 let layerTimer = 0;
@@ -892,7 +932,8 @@ function leave() {
     clearStay();
     if (room) room.leave();
     if (sfu) sfu.stop();
-    for (const t of [mine.micTrack, mine.camTrack, mine.screenTrack]) if (t) t.stop();
+    stopMicCapture();
+    for (const t of [mine.camTrack, mine.screenTrack]) if (t) t.stop();
     location.href = "/";
 }
 
@@ -919,6 +960,12 @@ addEventListener("keydown", (e) => {
 });
 $("pref-cam").value = pref("cam", "high");
 $("pref-screen").value = pref("screen", "motion");
+$("pref-noise").value = pref("noise", "strong");
+// Takes effect at once: if the mic is live, it is restarted with the new mode.
+$("pref-noise").addEventListener("change", (e) => {
+    setPref("noise", e.target.value);
+    if (me && !myMeta.muted) setMic(true);
+});
 $("pref-cam").addEventListener("change", (e) => setPref("cam", e.target.value));
 $("pref-screen").addEventListener("change", (e) => setPref("screen", e.target.value));
 addEventListener("resize", () => paint());

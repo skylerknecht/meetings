@@ -45,6 +45,13 @@
 <div id="prefs" class="scrim" hidden>
     <div class="card wide" role="dialog" aria-labelledby="prefs-title">
         <h2 id="prefs-title">Settings</h2>
+        <label class="row">Noise removal
+            <select id="pref-noise">
+                <option value="strong">Strong: removes keyboards, fans, background</option>
+                <option value="standard">Standard: the browser's own</option>
+                <option value="off">Off: for music</option>
+            </select>
+        </label>
         <label class="row">Camera quality
             <select id="pref-cam">
                 <option value="high">High: 1080p, 60 fps</option>
@@ -57,7 +64,7 @@
                 <option value="detail">Sharp: best for text and code</option>
             </select>
         </label>
-        <p class="note">Changes apply the next time you turn the camera or the share on.</p>
+        <p class="note">Camera and screen share changes apply the next time you turn them on.</p>
         <div class="usage">
             <div class="usage-head"><span>Cloudflare usage this month</span><b id="usage-text">…</b></div>
             <div class="bar"><i id="usage-bar"></i></div>
