@@ -21,7 +21,7 @@ import { meter } from "./meter.js";
 import {
     sealState, setKeySink, startSeal, myKeyPayload, notePeer, peerFingerprint,
     isTrusted, knownPeer, sealMediaKeyFor, takeMediaKey, trust, distrust, rotate,
-    commitKey, forgetPeer, holdsKey, isStale, noteBlocked,
+    commitKey, forgetPeer, forgetKeys, holdsKey, isStale, noteBlocked,
 } from "./seal.js";
 
 const $ = (id) => document.getElementById(id);
@@ -288,6 +288,10 @@ async function onSay(from, m) {
         await takeMediaKey(from, m.seal);
     } else if (m.need === "key") {
         if (isTrusted(from)) await handKeysTo(from);
+    } else if (m.dropped) {
+        // They revoked us. Stop fetching what we can no longer open; our own
+        // acceptance of them stands, so if they accept again it just works.
+        forgetKeys(from);
     } else return;
     paint();
     reconcile();
@@ -310,6 +314,11 @@ async function accept(uid) {
     if (!p || !knownPeer(uid)) return;
     await trust(uid, p.name);
     await handKeysTo(uid);
+    // Accepting gives them OUR key. Theirs has to be asked for when we are
+    // not already holding it -- which is exactly the case after revoking
+    // somebody and changing your mind: they never stopped accepting us, so
+    // nothing on their side would prompt them to send it again.
+    if (!holdsKey(uid)) room.say(uid, { need: "key" });
     toast(`Accepted ${p.name}.`);
     paint();
     reconcile();
@@ -319,6 +328,9 @@ function revoke(uid) {
     const p = people.get(uid);
     if (!p) return;
     distrust(uid);
+    // Told, so their side stops trying to open what it no longer can and
+    // shows the truth ("waiting for them to accept you") instead of a fault.
+    room.say(uid, { dropped: true });
     rekey();
     if (spot.startsWith(`${uid}:`)) spot = "";
     toast(`${p.name} is revoked. You cannot see or hear each other.`);

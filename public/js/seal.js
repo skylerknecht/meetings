@@ -565,4 +565,16 @@ export function forgetPeer(uid) {
 // Whether anything we send is actually sealed. Nobody trusted means nobody can
 // open it, and sending ciphertext to a room that cannot read it is worse than
 // sending plaintext: it looks like it is working.
+// They have stopped sharing their key with us (they revoked us, and said so).
+// Our acceptance of THEM is untouched -- that is our decision and it has not
+// changed -- but the keys of theirs we hold are now useless, and holding on to
+// them would leave us fetching media we can no longer open.
+export function forgetKeys(uid) {
+    pending.delete(uid);
+    stale.delete(uid);
+    misses.delete(uid);
+    dropKeys(uid);
+    sink.drop(uid);
+}
+
 export const anyoneTrusted = () => [...peers.keys()].some(isTrusted);
