@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0c12">
+<title>Meetings</title>
+<link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+
+<main id="join" class="card">
+    <h1>Meetings</h1>
+    <input id="join-room" placeholder="Room" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="40">
+    <input id="join-name" placeholder="Your name" autocomplete="off" maxlength="40">
+    <p id="join-error" class="error" hidden></p>
+    <button id="join-go" class="primary">Join</button>
+</main>
+
+<div id="app" hidden>
+    <button id="pill" class="pill" title="Connection"><i class="dot"></i><span id="room-name"></span></button>
+    <section id="stage" hidden></section>
+    <section id="tiles" class="grid"></section>
+    <p id="hint" class="hint" hidden></p>
+    <nav id="dock">
+        <button id="mic" class="off"><span>Unmute</span></button>
+        <button id="cam"><span>Camera</span></button>
+        <button id="screen"><span>Share</span></button>
+        <button id="who"><span>People</span></button>
+        <button id="settings"><span>Settings</span></button>
+        <button id="leave" class="danger"><span>Leave</span></button>
+    </nav>
+</div>
+
+<div id="keys" class="scrim" hidden>
+    <div class="card wide" role="dialog" aria-labelledby="keys-title">
+        <h2 id="keys-title">Who is here</h2>
+        <p class="note">Names come from the server and anyone can claim any name. The code is the part that cannot be faked: read yours out, and accept someone only when their code matches what they see for themselves.</p>
+        <p class="mine">Your code <b id="my-code"></b></p>
+        <div id="keys-list"></div>
+        <button id="keys-done">Done</button>
+    </div>
+</div>
+
+<div id="prefs" class="scrim" hidden>
+    <div class="card wide" role="dialog" aria-labelledby="prefs-title">
+        <h2 id="prefs-title">Settings</h2>
+        <label class="row">Camera quality
+            <select id="pref-cam">
+                <option value="high">High: 1080p, 60 fps</option>
+                <option value="standard">Standard: 720p, 30 fps</option>
+            </select>
+        </label>
+        <label class="row">Screen share
+            <select id="pref-screen">
+                <option value="motion">Smooth: best for video and games</option>
+                <option value="detail">Sharp: best for text and code</option>
+            </select>
+        </label>
+        <p class="note">Changes apply the next time you turn the camera or the share on.</p>
+        <p class="note" id="conn-note"></p>
+        <button id="prefs-done">Done</button>
+    </div>
+</div>
+
+<div id="toast" hidden></div>
+<div id="audio" hidden></div>
+<script type="module" src="/js/main.js"></script>
+</body>
+</html>

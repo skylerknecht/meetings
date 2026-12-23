@@ -1,0 +1,759 @@
+// The shell: join, the people, the tiles, the dock.
+//
+// Three modules do the real work and this file only introduces them to each
+// other:
+//
+//   room.js   who is here and what each of them publishes
+//   sfu.js    our peer connection to Cloudflare Realtime
+//   seal.js   who we have accepted, and the keys that follow from that
+//
+// THE ONE RULE THAT SHAPES EVERYTHING BELOW: we only ask for somebody's media
+// once we can read it. Accepting a person is what makes their camera appear,
+// revoking them is what makes it go, and there is no state in which their
+// frames are arriving and being thrown away.
+
+import { Room, cleanRoom } from "./room.js";
+import { Sfu, e2eeSupported } from "./sfu.js";
+import {
+    sealState, setKeySink, startSeal, myKeyPayload, notePeer, peerFingerprint,
+    isTrusted, knownPeer, sealMediaKeyFor, takeMediaKey, trust, distrust, rotate,
+    commitKey, forgetPeer, holdsKey, isStale, noteBlocked,
+} from "./seal.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+};
+
+// ------------------------------------------------------------------ settings
+
+const CAMERA = {
+    // Lowest first: the browser funds simulcast layers from the bottom up.
+    high: {
+        capture: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+        layers: [
+            { rid: "l", scaleResolutionDownBy: 4, maxBitrate: 300_000, maxFramerate: 30 },
+            { rid: "m", scaleResolutionDownBy: 2, maxBitrate: 1_200_000, maxFramerate: 30 },
+            { rid: "h", scaleResolutionDownBy: 1, maxBitrate: 6_000_000, maxFramerate: 60 },
+        ],
+    },
+    standard: {
+        capture: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+        layers: [
+            { rid: "l", scaleResolutionDownBy: 4, maxBitrate: 150_000, maxFramerate: 30 },
+            { rid: "m", scaleResolutionDownBy: 2, maxBitrate: 600_000, maxFramerate: 30 },
+            { rid: "h", scaleResolutionDownBy: 1, maxBitrate: 2_500_000, maxFramerate: 30 },
+        ],
+    },
+};
+const SCREEN = { maxBitrate: 8_000_000, maxFramerate: 60 };
+
+const pref = (key, fallback) => {
+    try { return localStorage.getItem(`meetings.${key}`) || fallback; } catch (e) { return fallback; }
+};
+const setPref = (key, value) => {
+    try { localStorage.setItem(`meetings.${key}`, value); } catch (e) { /* private mode */ }
+};
+
+// --------------------------------------------------------------------- state
+
+let room = null;
+let sfu = null;
+let worker = null;
+let me = null;                    // { uid, name }
+let roomName = "";
+const people = new Map();         // uid -> { uid, name, meta }
+// What we are watching. key is `${uid}:mic|cam|screen`.
+const pulls = new Map();          // key -> { key, uid, kind, role, sessionId, trackName, mid, track, rid }
+const tiles = new Map();          // id -> { id, uid, role, root, video, big, sub, label, muted }
+let spot = "";                    // tile id on the stage, or "" for the grid
+
+const mine = { mic: null, micTrack: null, cam: null, camTrack: null, screen: null, screenTrack: null };
+const myMeta = { sid: "", a: "", v: "", s: "", muted: true };
+
+let toastTimer = 0;
+function toast(text, ms = 3500) {
+    $("toast").textContent = text;
+    $("toast").hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { $("toast").hidden = true; }, ms);
+}
+
+// ---------------------------------------------------------------------- join
+
+const RESUME = "meetings.resume";
+
+function showJoinError(why) {
+    $("join-error").textContent = why;
+    $("join-error").hidden = false;
+    $("join-go").disabled = false;
+}
+
+async function join() {
+    const wanted = cleanRoom($("join-room").value);
+    const name = $("join-name").value.trim();
+    if (!wanted) { showJoinError("Enter a room name: letters, numbers and dashes."); $("join-room").focus(); return; }
+    if (!name) { showJoinError("Enter your name."); $("join-name").focus(); return; }
+    if (!e2eeSupported()) {
+        showJoinError("This browser cannot encrypt calls. Use a current Chrome, Edge, Safari or Firefox.");
+        return;
+    }
+    $("join-room").value = wanted;
+    $("join-error").hidden = true;
+    $("join-go").disabled = true;
+    setPref("name", name);
+
+    worker = new Worker("/js/e2ee-worker.js", { type: "module" });
+    worker.addEventListener("message", (e) => { if (e.data.t === "tally") onTally(e.data.people); });
+    worker.addEventListener("error", () => toast("Encryption worker failed to start."));
+    setKeySink({
+        mine: (raw, kid) => worker.postMessage({ t: "mine", raw, kid }),
+        peer: (uid, kid, raw) => worker.postMessage({ t: "peer", uid, kid, raw }),
+        drop: (uid) => worker.postMessage({ t: "drop", uid }),
+    });
+
+    room = new Room();
+    room.addEventListener("welcome", (e) => onWelcome(e.detail).catch(fatal));
+    room.addEventListener("joined", (e) => onJoined(e.detail));
+    room.addEventListener("left", (e) => onLeft(e.detail));
+    room.addEventListener("meta", (e) => onMeta(e.detail));
+    room.addEventListener("say", (e) => onSay(e.detail.from, e.detail.body));
+    room.addEventListener("error", (e) => { room.leave(); showJoinError(e.detail.why || "Could not join."); });
+    room.addEventListener("lost", () => { if (me) reconnect("The connection dropped."); else showJoinError("Could not reach the server."); });
+    room.join(wanted, name);
+}
+
+function fatal(err) {
+    console.error(err);
+    const why = String((err && err.message) || err);
+    if (!me || $("app").hidden) { if (room) room.leave(); showJoinError(why); } else toast(why, 8000);
+}
+
+const sealPending = [];
+
+async function onWelcome(m) {
+    me = { uid: m.uid, name: m.name };
+    roomName = m.room;
+    // From the server's answer, not from what was typed: the address bar
+    // always names the room you are actually in.
+    history.replaceState(null, "", `/${roomName}`);
+    $("room-name").textContent = roomName;
+    for (const p of m.people) people.set(p.uid, p);
+
+    // Keys first. Nothing is published until sealing is ready, so there is no
+    // moment at which a track exists that could carry an unsealed frame.
+    const ok = await startSeal(roomName);
+    if (!ok) throw new Error(sealState.error || "Encryption could not start.");
+    $("my-code").textContent = sealState.fp;
+
+    sfu = new Sfu(worker);
+    sfu.addEventListener("track", (e) => onTrack(e.detail));
+    sfu.addEventListener("state", (e) => onConnection(e.detail));
+    myMeta.sid = await sfu.start();
+
+    // The microphone's slot is negotiated now, empty. It makes this a normal
+    // offer-first connection even for somebody who never sends anything, and
+    // it makes unmuting a replaceTrack rather than a renegotiation.
+    mine.mic = await sfu.push("audio", null, [{ networkPriority: "high" }]);
+    myMeta.a = mine.mic.trackName;
+    room.meta(myMeta);
+
+    $("join").hidden = true;
+    $("app").hidden = false;
+    ensureTile("me:cam", me.uid, "cam");
+    for (const p of people.values()) {
+        ensureTile(`${p.uid}:cam`, p.uid, "cam");
+        if (p.meta && p.meta.s) ensureTile(`${p.uid}:screen`, p.uid, "screen");
+    }
+
+    for (const uid of people.keys()) publishKeys(uid, true);
+    for (const [from, body] of sealPending.splice(0)) await onSay(from, body);
+    paint();
+    reconcile();
+    // Open the codes if somebody here still needs checking -- asked a moment
+    // later, once their keys have had time to arrive. Asked now, nobody's keys
+    // are in yet, everybody looks unaccepted, and the dialog would open on
+    // every rejoin for people accepted long ago.
+    setTimeout(() => {
+        if ([...people.keys()].some((uid) => knownPeer(uid) && !isTrusted(uid))) openKeys();
+    }, 1200);
+    if (resume && resume.cam) setCamera(true);
+}
+
+function onJoined(p) {
+    people.set(p.uid, p);
+    ensureTile(`${p.uid}:cam`, p.uid, "cam");
+    toast(`${p.name} joined`);
+    paint();
+}
+
+function onLeft({ uid }) {
+    const p = people.get(uid);
+    if (!p) return;
+    const wasTrusted = isTrusted(uid);
+    people.delete(uid);
+    forgetPeer(uid);
+    dropTile(`${uid}:cam`);
+    dropTile(`${uid}:screen`);
+    if (spot.startsWith(`${uid}:`)) spot = "";
+    toast(`${p.name} left`);
+    // Somebody who held our key has gone. They could still fetch our frames
+    // from the SFU, so the key they hold stops being the key we send under.
+    if (wasTrusted) rekey();
+    paint();
+    reconcile();
+}
+
+function onMeta({ uid, meta }) {
+    const p = people.get(uid);
+    if (!p) return;
+    const sharing = !p.meta.s && meta.s;
+    p.meta = meta;
+    if (meta.s) ensureTile(`${uid}:screen`, uid, "screen"); else { dropTile(`${uid}:screen`); if (spot === `${uid}:screen`) spot = ""; }
+    // A new share takes an empty stage. It never takes one somebody chose.
+    if (sharing && !spot && holdsKey(uid)) spot = `${uid}:screen`;
+    paint();
+    reconcile();
+}
+
+// ---------------------------------------------------------------------- keys
+
+const publishKeys = (uid, reply) => {
+    const keys = myKeyPayload();
+    if (keys) room.say(uid, { keys, reply: !!reply });
+};
+
+async function handKeysTo(uid) {
+    const sealed = await sealMediaKeyFor(uid);
+    if (sealed) room.say(uid, { seal: sealed });
+}
+
+async function handKeys() {
+    await Promise.all([...people.keys()].filter(isTrusted).map(handKeysTo));
+}
+
+async function onSay(from, m) {
+    if (!m || typeof m !== "object" || !people.has(from)) return;
+    if (!sealState.ready) { sealPending.push([from, m]); return; }
+    if (m.keys) {
+        const fp = await notePeer(from, m.keys);
+        if (!fp) return;                       // not signed by who it claims
+        // They are asking for ours. Always answered: we cannot know whether
+        // an earlier copy arrived while they were still starting up.
+        if (m.reply) publishKeys(from, false);
+        // Accepted on a previous visit. Same fingerprint, same person, so
+        // there is nothing to ask a second time.
+        if (isTrusted(from)) await handKeysTo(from);
+    } else if (m.seal) {
+        await takeMediaKey(from, m.seal);
+    } else if (m.need === "key") {
+        if (isTrusted(from)) await handKeysTo(from);
+    } else return;
+    paint();
+    reconcile();
+}
+
+let rekeyTimer = 0;
+// A new key for everything we send, handed to everybody still accepted, and
+// only THEN switched to -- see commitKey in seal.js for why the order matters.
+function rekey() {
+    clearTimeout(rekeyTimer);
+    rekeyTimer = setTimeout(async () => {
+        if (!(await rotate())) return;
+        await handKeys();
+        setTimeout(commitKey, 400);
+    }, 50);
+}
+
+async function accept(uid) {
+    const p = people.get(uid);
+    if (!p || !knownPeer(uid)) return;
+    await trust(uid, p.name);
+    await handKeysTo(uid);
+    toast(`Accepted ${p.name}.`);
+    paint();
+    reconcile();
+}
+
+function revoke(uid) {
+    const p = people.get(uid);
+    if (!p) return;
+    distrust(uid);
+    rekey();
+    if (spot.startsWith(`${uid}:`)) spot = "";
+    toast(`${p.name} is revoked. You cannot see or hear each other.`);
+    paint();
+    reconcile();
+}
+
+// How long somebody's frames have been failing to open, in tallies (seconds).
+const blockedFor = new Map();
+function onTally(report) {
+    for (const [uid, t] of Object.entries(report)) {
+        if (t.ok > 0 || t.bad === 0) { blockedFor.delete(uid); continue; }
+        const n = (blockedFor.get(uid) || 0) + 1;
+        blockedFor.set(uid, n);
+        // Two seconds of nothing opening is past any rotation in flight.
+        if (n === 2 && noteBlocked(uid)) { room.say(uid, { need: "key" }); paint(); }
+        if (n > 2 && n % 5 === 0) room.say(uid, { need: "key" });
+    }
+}
+
+function openKeys() { $("keys").hidden = false; paintKeys(); }
+
+function paintKeys() {
+    const list = $("keys-list");
+    list.replaceChildren();
+    if (!people.size) list.append(el("p", "note", "Nobody else is here yet."));
+    for (const p of people.values()) {
+        const row = el("div", "person");
+        const who = el("div", "who");
+        who.append(el("b", "", p.name));
+        const fp = peerFingerprint(p.uid);
+        who.append(el("span", "code", fp || "waiting for their code\u2026"));
+        const state = el("div", "state");
+        row.append(who);
+        if (isTrusted(p.uid)) {
+            row.classList.add("ok");
+            state.textContent = holdsKey(p.uid) ? "You can see and hear each other." : "Waiting for them to accept you.";
+            who.append(state);
+            const b = el("button", "danger", "Revoke");
+            b.addEventListener("click", () => revoke(p.uid));
+            row.append(b);
+        } else if (fp) {
+            const b = el("button", "primary", "Accept");
+            b.addEventListener("click", () => accept(p.uid));
+            row.append(b);
+        }
+        list.append(row);
+    }
+}
+
+// --------------------------------------------------------------------- pulls
+//
+// What we SHOULD be watching is a pure function of the room and our keys.
+// reconcile() works that out, compares it with what we ARE watching, and
+// closes or opens the difference. It is the only thing that pulls or closes,
+// so there is no order of events that can leave a stray track behind.
+
+let reconciling = false, reconcileAgain = false;
+const retries = new Map();
+
+function desired() {
+    const out = new Map();
+    for (const p of people.values()) {
+        if (!holdsKey(p.uid) || !p.meta || !p.meta.sid) continue;
+        const add = (role, kind, trackName) => {
+            if (!trackName) return;
+            const key = `${p.uid}:${role}`;
+            out.set(key, { key, uid: p.uid, role, kind, sessionId: p.meta.sid, trackName });
+        };
+        add("mic", "audio", p.meta.a);
+        add("cam", "video", p.meta.v);
+        add("screen", "video", p.meta.s);
+    }
+    return out;
+}
+
+async function reconcile() {
+    if (!sfu || !sfu.pc) return;
+    if (reconciling) { reconcileAgain = true; return; }
+    reconciling = true;
+    try {
+        const want = desired();
+        const closing = [];
+        for (const [key, it] of pulls) {
+            const w = want.get(key);
+            if (w && w.trackName === it.trackName && w.sessionId === it.sessionId) continue;
+            pulls.delete(key);
+            detach(it);
+            if (it.mid) closing.push(it.mid);
+        }
+        if (closing.length) await sfu.close(closing);
+
+        const opening = [];
+        for (const [key, w] of want) {
+            if (pulls.has(key)) continue;
+            if (w.role === "cam") w.rid = ridFor(`${w.uid}:cam`);
+            pulls.set(key, w);
+            opening.push(w);
+        }
+        if (opening.length) {
+            const failed = await sfu.pull(opening);
+            for (const it of failed) {
+                pulls.delete(it.key);
+                const n = (retries.get(it.key) || 0) + 1;
+                retries.set(it.key, n);
+                if (n <= 8) setTimeout(reconcile, 750 * n);
+            }
+            for (const it of opening) if (!failed.includes(it)) retries.delete(it.key);
+        }
+    } catch (err) {
+        console.error(err);
+        toast(`Media: ${err.message}`, 6000);
+    } finally {
+        reconciling = false;
+        if (reconcileAgain) { reconcileAgain = false; reconcile(); }
+    }
+    paint();
+}
+
+function onTrack({ key, track }) {
+    const it = pulls.get(key);
+    if (!it) return;
+    it.track = track;
+    if (it.kind === "audio") {
+        const a = it.audio = new Audio();
+        a.autoplay = true;
+        a.srcObject = new MediaStream([track]);
+        $("audio").append(a);
+        a.play().catch(() => needGesture());
+    }
+    paint();
+}
+
+function detach(it) {
+    if (it.audio) { it.audio.srcObject = null; it.audio.remove(); it.audio = null; }
+    it.track = null;
+}
+
+// A browser that refused to start sound without a tap gets one.
+let gestureAsked = false;
+function needGesture() {
+    if (gestureAsked) return;
+    gestureAsked = true;
+    toast("Tap anywhere to turn sound on.", 8000);
+    addEventListener("pointerdown", () => {
+        gestureAsked = false;
+        for (const a of $("audio").querySelectorAll("audio")) a.play().catch(() => {});
+    }, { once: true });
+}
+
+// ------------------------------------------------------------------- my media
+
+async function setMic(on) {
+    if (!mine.mic) return;
+    if (on) {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            });
+            mine.micTrack = stream.getAudioTracks()[0];
+        } catch (err) { toast(deviceError("microphone", err)); return; }
+        await mine.mic.sender.replaceTrack(mine.micTrack);
+    } else {
+        await mine.mic.sender.replaceTrack(null);
+        if (mine.micTrack) mine.micTrack.stop();
+        mine.micTrack = null;
+    }
+    myMeta.muted = !on;
+    room.meta({ muted: myMeta.muted });
+    paint();
+}
+
+async function setCamera(on) {
+    if (on === !!mine.cam) return;
+    try {
+        if (on) {
+            const q = CAMERA[pref("cam", "high")] || CAMERA.high;
+            let stream;
+            try { stream = await navigator.mediaDevices.getUserMedia({ video: q.capture }); }
+            catch (err) { toast(deviceError("camera", err)); return; }
+            mine.camTrack = stream.getVideoTracks()[0];
+            mine.camTrack.addEventListener("ended", () => setCamera(false));
+            mine.cam = await sfu.push("video", mine.camTrack, q.layers);
+            myMeta.v = mine.cam.trackName;
+        } else {
+            const mid = mine.cam.mid;
+            mine.cam = null;
+            if (mine.camTrack) mine.camTrack.stop();
+            mine.camTrack = null;
+            myMeta.v = "";
+            await sfu.close([mid]);
+        }
+        room.meta({ v: myMeta.v });
+    } catch (err) { fatal(err); }
+    paint();
+}
+
+async function setScreen(on) {
+    if (on === !!mine.screen) return;
+    try {
+        if (on) {
+            if (!navigator.mediaDevices.getDisplayMedia) { toast("This browser cannot share a screen."); return; }
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getDisplayMedia({
+                    video: { frameRate: { ideal: SCREEN.maxFramerate, max: SCREEN.maxFramerate } },
+                    audio: false,
+                });
+            } catch (err) {
+                if (err && err.name !== "NotAllowedError") toast(deviceError("screen", err));
+                return;
+            }
+            mine.screenTrack = stream.getVideoTracks()[0];
+            // "motion" keeps the frame rate and lets sharpness give; "detail"
+            // keeps every pixel and lets the frame rate give.
+            try { mine.screenTrack.contentHint = pref("screen", "motion"); } catch (e) { /* unsupported */ }
+            // The browser's own "Stop sharing" bar is where most people stop.
+            mine.screenTrack.addEventListener("ended", () => setScreen(false));
+            mine.screen = await sfu.push("video", mine.screenTrack, [{ ...SCREEN }]);
+            myMeta.s = mine.screen.trackName;
+            ensureTile("me:screen", me.uid, "screen");
+        } else {
+            const mid = mine.screen.mid;
+            mine.screen = null;
+            if (mine.screenTrack) mine.screenTrack.stop();
+            mine.screenTrack = null;
+            myMeta.s = "";
+            dropTile("me:screen");
+            if (spot === "me:screen") spot = "";
+            await sfu.close([mid]);
+        }
+        room.meta({ s: myMeta.s });
+    } catch (err) { fatal(err); }
+    paint();
+}
+
+function deviceError(what, err) {
+    const n = err && err.name;
+    if (n === "NotAllowedError" || n === "SecurityError") return `The ${what} is blocked for this site.`;
+    if (n === "NotFoundError") return `No ${what} was found.`;
+    if (n === "NotReadableError") return `The ${what} is in use by another app.`;
+    return `Could not start the ${what}.`;
+}
+
+// --------------------------------------------------------------------- tiles
+
+function ensureTile(id, uid, role) {
+    if (tiles.has(id)) return tiles.get(id);
+    const root = el("button", "tile");
+    const video = el("video");
+    video.autoplay = true; video.muted = true; video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    const big = el("div", "big");
+    const sub = el("div", "sub");
+    const label = el("div", "label");
+    const muted = el("div", "muted", "muted");
+    root.append(video, big, sub, label, muted);
+    const t = { id, uid, role, root, video, big, sub, label, muted, src: null };
+    root.addEventListener("click", () => onTileClick(t));
+    tiles.set(id, t);
+    return t;
+}
+
+function dropTile(id) {
+    const t = tiles.get(id);
+    if (!t) return;
+    t.video.srcObject = null;
+    t.root.remove();
+    tiles.delete(id);
+}
+
+function onTileClick(t) {
+    const mineTile = t.uid === me.uid;
+    if (!mineTile && !holdsKey(t.uid)) { openKeys(); return; }
+    spot = spot === t.id ? "" : t.id;
+    paint();
+}
+
+function setVideo(t, track) {
+    if (t.src === track) return;
+    t.src = track;
+    t.video.srcObject = track ? new MediaStream([track]) : null;
+    if (track) t.video.play().catch(() => {});
+}
+
+function paintTile(t) {
+    const self = t.uid === me.uid;
+    const p = self ? { name: me.name, meta: myMeta } : people.get(t.uid);
+    if (!p) return;
+    const who = self ? `${p.name} (you)` : p.name;
+    let track = null, sub = "", locked = false;
+
+    if (self) {
+        track = t.role === "cam" ? mine.camTrack : null;
+        if (t.role === "screen") sub = "You are sharing your screen";
+    } else if (!knownPeer(t.uid)) {
+        sub = "Connecting\u2026";
+    } else if (!isTrusted(t.uid)) {
+        locked = true;
+        t.sub.replaceChildren(el("span", "code", peerFingerprint(t.uid)), "Tap to check their code");
+    } else if (!holdsKey(t.uid)) {
+        sub = "Waiting for them to accept you";
+    } else {
+        const it = pulls.get(`${t.uid}:${t.role}`);
+        track = it ? it.track : null;
+        if (isStale(t.uid)) sub = "Lost their key \u2014 asking again";
+    }
+    if (!locked) t.sub.textContent = sub;
+    setVideo(t, track);
+    t.root.classList.toggle("has-video", !!track);
+    t.root.classList.toggle("locked", locked);
+    t.root.classList.toggle("mirror", self && t.role === "cam");
+    t.big.textContent = t.role === "screen" ? `${p.name}\u2019s screen` : p.name;
+    t.label.textContent = t.role === "screen" ? `${who} \u2014 screen` : who;
+    t.label.hidden = !track;
+    t.muted.hidden = t.role !== "cam" || p.meta.muted === false;
+}
+
+// The biggest 16:9 tile that lets `n` of them fit in a w-by-h box.
+function gridTileWidth(n, w, h, gap) {
+    let best = 0;
+    for (let cols = 1; cols <= n; cols++) {
+        const rows = Math.ceil(n / cols);
+        let tw = (w - gap * (cols - 1)) / cols;
+        let th = tw * 9 / 16;
+        if (rows * th + gap * (rows - 1) > h) {
+            th = (h - gap * (rows - 1)) / rows;
+            tw = th * 16 / 9;
+        }
+        if (tw > best) best = tw;
+    }
+    return Math.max(80, Math.floor(best));
+}
+
+function paint() {
+    if (!me || $("app").hidden) return;
+    if (spot && !tiles.has(spot)) spot = "";
+    const stage = $("stage"), strip = $("tiles");
+    const order = [...tiles.values()].sort((a, b) =>
+        (a.role === "screen" ? 0 : 1) - (b.role === "screen" ? 0 : 1));
+
+    stage.hidden = !spot;
+    strip.className = spot ? "strip" : "grid";
+    for (const t of order) {
+        const home = t.id === spot ? stage : strip;
+        if (t.root.parentElement !== home) { home.append(t.root); if (t.src) t.video.play().catch(() => {}); }
+        t.root.style.width = "";
+        paintTile(t);
+    }
+    if (!spot) {
+        const box = strip.getBoundingClientRect();
+        const w = gridTileWidth(order.length, box.width - 16, box.height - 16, 8);
+        for (const t of order) t.root.style.width = `${w}px`;
+    }
+
+    const others = [...people.values()];
+    const hint = !others.length ? "Nobody else is here yet. Send them this page\u2019s address."
+        : others.some((p) => knownPeer(p.uid) && !isTrusted(p.uid)) ? "Someone is waiting: open People to check their code."
+        : "";
+    $("hint").textContent = hint;
+    $("hint").hidden = !hint;
+
+    $("mic").className = myMeta.muted ? "off" : "on";
+    $("mic").firstElementChild.textContent = myMeta.muted ? "Unmute" : "Mute";
+    $("cam").className = mine.cam ? "on" : "";
+    $("screen").className = mine.screen ? "on" : "";
+    $("screen").firstElementChild.textContent = mine.screen ? "Stop share" : "Share";
+    // An open dialog is part of the picture: a code that arrives while it is
+    // up has to appear in it, not on the next time it is opened.
+    if (!$("keys").hidden) paintKeys();
+    scheduleLayers();
+}
+
+// Which simulcast layer a camera tile deserves, from how big it is on THIS
+// screen. A thumbnail has no use for 1080p and should not cost anybody the
+// bandwidth of one.
+function ridFor(tileId) {
+    const t = tiles.get(tileId);
+    if (!t || !t.root.isConnected) return "l";
+    const px = t.root.clientWidth * (window.devicePixelRatio || 1);
+    return px >= 900 ? "h" : px >= 380 ? "m" : "l";
+}
+
+let layerTimer = 0;
+function scheduleLayers() {
+    clearTimeout(layerTimer);
+    layerTimer = setTimeout(() => {
+        for (const it of pulls.values()) {
+            if (it.role !== "cam" || !it.mid) continue;
+            const rid = ridFor(`${it.uid}:cam`);
+            if (rid !== it.rid) { it.rid = rid; sfu.prefer(it, rid); }
+        }
+    }, 400);
+}
+
+// ---------------------------------------------------------------- connection
+
+function onConnection(state) {
+    const pill = $("pill");
+    pill.classList.toggle("ok", state === "connected");
+    pill.classList.toggle("bad", state === "failed" || state === "disconnected");
+    $("conn-note").textContent = `Connection: ${state}`;
+    if (state === "failed") reconnect("The media connection failed.");
+}
+
+// Rejoin from the top. Keys are bound to the session and the server hands out
+// a new identity per connection, so there is nothing worth patching in place.
+// The camera comes back as it was; the microphone comes back muted, because
+// that is the safe way to be wrong about it.
+let reconnecting = false;
+function reconnect(why) {
+    if (reconnecting) return;
+    reconnecting = true;
+    toast(`${why} Rejoining\u2026`, 10000);
+    let tries = [];
+    try { tries = JSON.parse(sessionStorage.getItem(`${RESUME}.tries`) || "[]"); } catch (e) { /* fresh */ }
+    const now = Date.now();
+    tries = tries.filter((t) => now - t < 60_000);
+    if (tries.length >= 4) { toast("Could not stay connected. Reload to try again.", 60000); return; }
+    tries.push(now);
+    try {
+        sessionStorage.setItem(`${RESUME}.tries`, JSON.stringify(tries));
+        sessionStorage.setItem(RESUME, JSON.stringify({ room: roomName, name: me.name, cam: !!mine.cam }));
+    } catch (e) { /* lands on the join form instead */ }
+    setTimeout(() => location.reload(), 1200);
+}
+
+function leave() {
+    if (room) room.leave();
+    if (sfu) sfu.stop();
+    for (const t of [mine.micTrack, mine.camTrack, mine.screenTrack]) if (t) t.stop();
+    location.href = "/";
+}
+
+// ---------------------------------------------------------------------- wire
+
+$("join-go").addEventListener("click", join);
+$("join-room").addEventListener("keydown", (e) => { if (e.key === "Enter") $("join-name").focus(); });
+$("join-name").addEventListener("keydown", (e) => { if (e.key === "Enter") join(); });
+$("mic").addEventListener("click", () => setMic(myMeta.muted));
+$("cam").addEventListener("click", () => setCamera(!mine.cam));
+$("screen").addEventListener("click", () => setScreen(!mine.screen));
+$("who").addEventListener("click", openKeys);
+$("keys-done").addEventListener("click", () => { $("keys").hidden = true; });
+$("settings").addEventListener("click", () => { $("prefs").hidden = false; });
+$("pill").addEventListener("click", () => { $("prefs").hidden = false; });
+$("prefs-done").addEventListener("click", () => { $("prefs").hidden = true; });
+$("leave").addEventListener("click", leave);
+for (const id of ["keys", "prefs"]) {
+    $(id).addEventListener("click", (e) => { if (e.target === $(id)) $(id).hidden = true; });
+}
+addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { $("keys").hidden = true; $("prefs").hidden = true; }
+});
+$("pref-cam").value = pref("cam", "high");
+$("pref-screen").value = pref("screen", "motion");
+$("pref-cam").addEventListener("change", (e) => setPref("cam", e.target.value));
+$("pref-screen").addEventListener("change", (e) => setPref("screen", e.target.value));
+addEventListener("resize", () => paint());
+
+// Removed BEFORE it is used, so a stamp that cannot be joined cannot reload
+// into itself forever.
+let resume = null;
+try {
+    const raw = sessionStorage.getItem(RESUME);
+    sessionStorage.removeItem(RESUME);
+    resume = raw ? JSON.parse(raw) : null;
+} catch (e) { /* private mode */ }
+
+let fromPath = "";
+try { fromPath = decodeURIComponent(location.pathname.slice(1)); } catch (e) { /* not a room */ }
+$("join-room").value = cleanRoom((resume && resume.room) || fromPath);
+$("join-name").value = (resume && resume.name) || pref("name", "");
+if (resume && resume.room && resume.name) join();
+else ($("join-room").value ? $("join-name") : $("join-room")).focus();

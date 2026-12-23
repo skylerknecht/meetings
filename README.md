@@ -1,0 +1,51 @@
+# Meetings
+
+Encrypted video calls for a small group: camera, microphone and screen share.
+
+Media goes browser → [Cloudflare Realtime](https://developers.cloudflare.com/realtime/) → browser over WebRTC.
+Every frame is encrypted in the browser before it leaves (SFrame, RFC 9605), so
+neither Cloudflare nor this Worker can see or hear a call. People verify each
+other by reading out a short code and pressing Accept.
+
+No build step. The repository deploys as it is.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `src/worker.js` | The whole server: serves the page, forwards five Realtime API calls with the app secret attached, and runs one Durable Object per room (roster and key-exchange relay). Touches no media. |
+| `public/js/main.js` | The interface and the glue between the modules below. |
+| `public/js/sfu.js` | The one peer connection to Cloudflare Realtime: push, pull, close. |
+| `public/js/room.js` | The room WebSocket. |
+| `public/js/seal.js` | Identity keys, the read-aloud codes, accept and revoke, media key exchange. |
+| `public/js/sframe.js` | SFrame, RFC 9605. |
+| `public/js/framecrypt.js` | Seals one encoded frame, leaving the few bytes the SFU must read. |
+| `public/js/e2ee-worker.js` | Runs the sealing on every frame sent and received. |
+| `test/` | `npm test`: frame encryption and the key exchange between two people. |
+
+## Deploy
+
+1. In the Cloudflare dashboard, create an app under **Realtime → SFU**. Note its App ID and App Secret.
+2. Connect this repository to a Worker named `meetings` (Workers & Pages → Create → Import a repository). Leave the build command empty; the deploy command is `npx wrangler deploy`.
+3. On the Worker, under **Settings → Variables & Secrets**, add:
+   - `CALLS_APP_ID`: the App ID (text)
+   - `CALLS_APP_SECRET`: the App Secret (secret)
+
+Every push to `main` redeploys.
+
+## Run locally
+
+```sh
+npm install
+printf 'CALLS_APP_ID=...\nCALLS_APP_SECRET=...\n' > .dev.vars
+npm run dev
+```
+
+## Known limits
+
+- **VP8 only.** The bytes left unencrypted are VP8's. H.264 (hardware encoding) needs NAL-aware sealing and is the next step.
+- **No TURN relay yet.** Networks that block UDP entirely will not connect.
+- **No replay protection on media frames.** A relay could re-send an old frame; it cannot forge or read one.
+- **The page is served by the same Worker it hides media from.** Whoever controls the deployment can ship a build that leaks keys. That is the limit of doing this in a web page.
+- **The Realtime proxy is not authenticated.** It only accepts same-origin requests and five call shapes, but anyone who can load the page can open sessions against your quota.
+- Not built yet: games, chat, per-person volume, device pickers, a statistics panel.
