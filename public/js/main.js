@@ -779,8 +779,11 @@ function paintTile(t) {
     let track = null, sub = "", locked = false;
 
     if (self) {
-        track = t.role === "cam" ? mine.camTrack : null;
-        if (t.role === "screen") sub = "You are sharing your screen";
+        // Your own share is shown to you as everybody else sees it. Without
+        // that there is no way to tell which window you picked, or that the
+        // thing you meant to show is the thing on screen.
+        track = t.role === "cam" ? mine.camTrack : mine.screenTrack;
+        if (t.role === "screen" && !track) sub = "Starting your screen share\u2026";
     } else if (!knownPeer(t.uid)) {
         sub = "Connecting\u2026";
     } else if (!isTrusted(t.uid)) {
